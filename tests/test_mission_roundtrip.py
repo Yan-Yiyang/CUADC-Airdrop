@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
 import json
 import math
@@ -58,7 +57,7 @@ class _RoundTripDrone:
         drone = self
 
         class MissionRaw:
-            async def upload_mission(self, items: list[Any]) -> None:
+            def upload_mission(self, items: list[Any]) -> None:
                 drone.stored = []
                 for item in items:
                     fields = {name: getattr(item, name) for name in _RAW_FIELDS}
@@ -77,8 +76,14 @@ class _RoundTripDrone:
                         drone.mutate(fields)
                     drone.stored.append(SimpleNamespace(**fields))
 
-            async def download_mission(self) -> list[SimpleNamespace]:
+            def download_mission(self) -> list[SimpleNamespace]:
                 return list(drone.stored)
+
+            def cancel_mission_upload(self) -> None:
+                return None
+
+            def cancel_mission_download(self) -> None:
+                return None
 
         self.mission_raw = MissionRaw()
 
@@ -90,11 +95,11 @@ class _Thread:
     def require_drone(self) -> _RoundTripDrone:
         return self.drone
 
-    def submit(self, coroutine: Any) -> concurrent.futures.Future[Any]:
+    def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
         future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         try:
-            future.set_result(asyncio.run(coroutine))
-        except BaseException as exc:  # noqa: BLE001 - 与 run_coroutine_threadsafe 一致
+            future.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - 与工作线程 submit 一致透传全部异常
             future.set_exception(exc)
         return future
 

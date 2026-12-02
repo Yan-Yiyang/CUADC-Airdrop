@@ -1,6 +1,6 @@
 """线程安全的进程内遥测代理。
 
-官方示例中每条遥测流都是独立的 ``async for``；本代理把这些分散的更新
+MAVSDK 的每条遥测流通过各自回调独立推送；本代理把这些分散的更新
 合并成一份"最新快照"，作为同进程内飞机状态的唯一数据源。其他线程可以：
 
 * 通过 :meth:`TelemetryBroker.get_snapshot` 读取最新快照的副本；
@@ -32,7 +32,7 @@ SnapshotCallback = Callable[[TelemetrySnapshot], None]
 # get_snapshot_at 支持的查询模式
 SUPPORTED_QUERY_MODES = frozenset({"interpolate", "nearest"})
 
-# 时间估计时不参与数值内插的时间类字段
+# 时间估计时不参与数值内插的时间类与诊断字段
 _SKIP_INTERP_FIELDS = {
     "timestamp",
     "attitude_timestamp_us",
@@ -41,6 +41,10 @@ _SKIP_INTERP_FIELDS = {
     "quaternion_timestamp_us",
     "quaternion_received_at",
     "alignment_source_timestamp_us",
+    "timesync_synced",
+    "timesync_offset_ns",
+    "timesync_rtt_ns",
+    "timesync_received_at",
 }
 
 # 离散量字段：不是连续量，内插出来的是无意义的小数。**必须显式排除**——
@@ -49,7 +53,15 @@ _SKIP_INTERP_FIELDS = {
 #   mission_current: 2 → 4 会内插出 3.0 ⇒ int(3.0) 让任务完成判定提前一格
 # 取 copy_from 那一端的原值（内插取 left、外推取 right），语义与"只有一端有值"一致。
 _DISCRETE_FIELDS = frozenset(
-    {"in_air", "mission_current", "mission_total", "position_velocity_received_at"}
+    {
+        "in_air",
+        "mission_current",
+        "mission_total",
+        "position_velocity_received_at",
+        "timesync_synced",
+        "timesync_offset_ns",
+        "timesync_rtt_ns",
+    }
 )
 
 # 欧拉角字段：混合时必须走"最短弧"，否则 179° → -179° 会错误地经过 0°
@@ -371,6 +383,13 @@ class TelemetryBroker:
         """发布一次"是否在空中"更新（可选流；状态机的等起飞门用它）。"""
         return self._update(lambda s: s.update_in_air(in_air))
 
+    def update_timesync_status(self, status: Any) -> TelemetrySnapshot:
+        """发布一次 MAVSDK ``TIMESYNC`` 时间同步诊断更新（可选流）。"""
+        return self._update(
+            lambda s: s.update_timesync_status(status),
+            timesync_received=True,
+        )
+
     def publish(self, snapshot: TelemetrySnapshot) -> TelemetrySnapshot:
         """直接发布一条**完整快照**（保留它自己的 ``timestamp``、不做节流）。
 
@@ -427,6 +446,7 @@ class TelemetryBroker:
         *,
         position_velocity_received: bool = False,
         quaternion_received: bool = False,
+        timesync_received: bool = False,
     ) -> TelemetrySnapshot:
         with self._condition:
             previous_timestamp = self._latest.timestamp
@@ -437,6 +457,8 @@ class TelemetryBroker:
                 snapshot.position_velocity_received_at = snapshot.timestamp
             if quaternion_received:
                 snapshot.quaternion_received_at = snapshot.timestamp
+            if timesync_received:
+                snapshot.timesync_received_at = snapshot.timestamp
             self._latest = snapshot
             # 墙钟回退 ⇒ 历史不再是升序，而内插的正确性完全建立在升序上
             # （_evaluate_snapshot_locked 用 history[0]/history[-1] 当最小/最大）。
@@ -457,6 +479,8 @@ class TelemetryBroker:
                     snapshot.position_velocity_received_at = None
                 if not quaternion_received:
                     snapshot.quaternion_received_at = None
+                if not timesync_received:
+                    snapshot.timesync_received_at = None
             self._source_history.add(snapshot)
             # 历史按固定采样率写入：各条高频遥测流在此合并成均匀序列。
             # 节流用单调钟，墙钟只负责打时间戳。

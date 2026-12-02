@@ -164,25 +164,103 @@ def test_quaternion_slerp_and_euler_are_consistent():
 
 
 def test_raw_position_stream_retains_boot_timestamp():
-    import asyncio
     import json
+    import threading
 
     from airdrop.telemetry.mavsdk_thread import MavsdkThread
 
-    async def messages(name):
-        assert name == "LOCAL_POSITION_NED"
-        yield SimpleNamespace(
-            fields_json=json.dumps(dict(time_boot_ms=1234, x=1, y=2, z=-3, vx=4, vy=5, vz=6))
-        )
+    subscribed: dict[str, Any] = {}
+    unsubscribed: list[str] = []
+
+    class FakeTelemetry:
+        def subscribe_position(self, _cb):
+            return "pos"
+
+        def unsubscribe_position(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_home(self, _cb):
+            return "home"
+
+        def unsubscribe_home(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_attitude_euler(self, _cb):
+            return "euler"
+
+        def unsubscribe_attitude_euler(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_attitude_quaternion(self, _cb):
+            return "quat"
+
+        def unsubscribe_attitude_quaternion(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_wind(self, _cb):
+            return "wind"
+
+        def unsubscribe_wind(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_flight_mode(self, _cb):
+            return "mode"
+
+        def unsubscribe_flight_mode(self, handle):
+            unsubscribed.append(handle)
+
+        def subscribe_in_air(self, _cb):
+            return "in_air"
+
+        def unsubscribe_in_air(self, handle):
+            unsubscribed.append(handle)
+
+    class FakeMavlinkDirect:
+        def subscribe_message(self, name, callback):
+            assert name == "LOCAL_POSITION_NED"
+            subscribed[name] = callback
+            return "lpn-handle"
+
+        def unsubscribe_message(self, handle):
+            unsubscribed.append(handle)
 
     broker = TelemetryBroker(source_time_alignment=True)
     thread = MavsdkThread(broker, source_time_alignment=True)
-    drone = SimpleNamespace(mavlink_direct=SimpleNamespace(message=messages))
-    asyncio.run(thread._stream_source_position(cast(Any, drone)))
+    session = SimpleNamespace(telemetry=FakeTelemetry(), mavlink_direct=FakeMavlinkDirect())
+    unsubscribers: list[Any] = []
+    session_ended = threading.Event()
+    thread._subscribe_telemetry_streams(cast(Any, session), unsubscribers, session_ended)
+
+    callback = subscribed["LOCAL_POSITION_NED"]
+    callback(
+        SimpleNamespace(
+            fields_json=json.dumps(dict(time_boot_ms=1234, x=1, y=2, z=-3, vx=4, vy=5, vz=6))
+        ),
+        None,
+    )
     result = broker.get_snapshot()
     assert result.position_timestamp_us == 1_234_000
     assert result.north_m == 1
+    assert result.east_m == 2
+    assert result.down_m == -3
+    assert result.vx_m_s == 4
+    assert result.vy_m_s == 5
+    assert result.vz_m_s == 6
     assert result.position_velocity_received_at == result.timestamp
+
+    # 会话结束标志置位后，迟到回调不得继续写入代理。
+    session_ended.set()
+    callback(
+        SimpleNamespace(
+            fields_json=json.dumps(dict(time_boot_ms=9999, x=99, y=99, z=-99, vx=0, vy=0, vz=0))
+        ),
+        None,
+    )
+    assert broker.get_snapshot().position_timestamp_us == 1_234_000
+
+    for unsubscribe in reversed(unsubscribers):
+        unsubscribe()
+    assert "lpn-handle" in unsubscribed
 
 
 def test_small_wall_clock_rollback_clears_stale_source_fields(monkeypatch):

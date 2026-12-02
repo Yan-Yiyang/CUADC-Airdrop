@@ -81,6 +81,11 @@ class TelemetrySnapshot:
     in_air: bool | None = None
     #: 本地接收位置/速度合流消息的墙钟时刻；不代表飞控采样时间。
     position_velocity_received_at: float | None = None
+    #: MAVSDK ``TIMESYNC`` 链路时间同步诊断（未启用或尚未完成同步时为空）
+    timesync_synced: bool | None = None
+    timesync_offset_ns: int | None = None
+    timesync_rtt_ns: int | None = None
+    timesync_received_at: float | None = None
 
     def update_global_position(self, position: Any) -> None:
         """从 MAVSDK ``Telemetry.Position`` 对象复制字段。"""
@@ -151,14 +156,16 @@ class TelemetrySnapshot:
         self.mission_total = int(total)
 
     def update_flight_mode(self, mode: Any) -> None:
-        """飞行模式（MAVSDK ``FlightMode`` 枚举）→ 字符串名字。
+        """将飞行模式（MAVSDK ``FlightMode`` 枚举或名称）规范化为字符串名称。
 
-        ⚠ ``start_mission()`` 回成功不等于进了任务模式：飞控可能拒绝模式切换而
-        只发 ACK（实测：``mission.start_mission()`` 不抛异常，模式却停在 ``HOLD``，
-        导航器随后打印 ``No valid mission available, loitering``）。状态机靠这个字段
-        做"真的进了 MISSION"的正向确认（见 :meth:`MissionRunner._tick_recon`）。
+        ``start_mission()`` 返回成功并不保证飞控进入任务模式；状态机依赖本字段
+        对 ``"MISSION"`` 等飞行模式做正向确认（见 :meth:`MissionRunner._tick_recon`）。
         """
-        self.flight_mode = str(mode).split(".")[-1]
+        name = getattr(mode, "name", None)
+        if isinstance(name, str) and name:
+            self.flight_mode = name
+        else:
+            self.flight_mode = str(mode).split(".")[-1]
 
     def update_in_air(self, in_air: Any) -> None:
         """是否在空中（可选流）。
@@ -167,6 +174,12 @@ class TelemetrySnapshot:
         侦查航线，等于让飞机在地面就想执行任务）。
         """
         self.in_air = bool(in_air)
+
+    def update_timesync_status(self, status: Any) -> None:
+        """从 MAVSDK ``TimesyncStatus`` 对象复制链路时间同步诊断字段。"""
+        self.timesync_synced = bool(status.synced)
+        self.timesync_offset_ns = int(status.offset_ns)
+        self.timesync_rtt_ns = int(status.rtt_ns)
 
     def update_attitude_quaternion(self, quaternion: Any) -> None:
         """从 MAVSDK ``Quaternion`` 对象复制字段。"""

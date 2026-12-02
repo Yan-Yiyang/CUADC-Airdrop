@@ -1,6 +1,6 @@
 """遥测与控制模块。
 
-- :class:`MavsdkThread`：MAVSDK 专用工作线程（独立 asyncio 循环 + supervisor 重连）；
+- :class:`MavsdkThread`：MAVSDK 专用工作线程（独立命令队列线程 + supervisor 重连 + 原生同步/回调）；
 - :class:`TelemetryBroker`：线程安全遥测代理（最新快照合并 + 定采样率历史 + 内插/外推）；
 - :class:`DroneController`：任务级控制（mission 上传/启动、hold/rtl、gripper 投放、
   查 NED 原点）——状态机面向 :class:`MissionController` 协议编程，离线测试用假控制器；

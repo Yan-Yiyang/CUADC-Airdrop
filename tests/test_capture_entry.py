@@ -46,7 +46,8 @@ def test_capture_entry_records_and_closes_resources(
 
     class TelemetryInput:
         @classmethod
-        def from_config(cls, config, *, broker: TelemetryBroker):
+        def from_config(cls, config, *, broker: TelemetryBroker, on_event=None):
+            del config, on_event
             brokers.append(broker)
             return cls()
 

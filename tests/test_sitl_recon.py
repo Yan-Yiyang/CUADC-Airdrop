@@ -18,8 +18,7 @@
   * 最终误差 < 2 m（原始口径与"自标定延时"口径各查一遍，留一验证的结果也要 < 2 m）。
 
   SITL 没在跑就 ``skip``（不报失败）——避免"忘了起仿真"被当成代码坏了。
-  全流程分钟级，所以这条用例把超时放宽到 30 min，**而不是关掉兜底**（``timeout(0)``）：
-  探活那一步曾经因为 ``MavsdkThread.stop()`` 永久阻塞而永远回不来，把整轮全量测试挂死。
+  全流程分钟级，因此将超时放宽至 30 min 而非禁用超时保护，确保异常阻塞仍可被及时中止。
 
 * 报告阶段的原点解析与 lag 扫描——**纯离线**，默认跑，盯的是"任务跑完了但报告崩在
   最后一步"那条缺陷（见 :func:`test_report_origin_survives_broker_reset`）。
@@ -27,14 +26,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
-import contextlib
 import json
 import math
 import os
+import queue
 import socket
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -49,13 +48,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _sitl_is_up(timeout: float = 8.0) -> bool:
-    """SITL 在跑吗：直接听 14540 上有没有数据，**不建 MAVSDK 会话**。
-
-    刻意不用 ``MavsdkThread.connect()`` 探活：那要拉起 mavsdk_server 与 gRPC 通道，而
-    "连不上再收尾"这条路径实测会卡死整个进程（gRPC poller 线程报
-    ``Event loop is closed``）——探活只需要知道
-    "14540 上有没有人在发心跳"。
-    """
+    """直接监听 14540 UDP 端口判断 SITL 是否在发包，避免探活阶段创建完整 MAVSDK 会话。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind(("0.0.0.0", 14540))
@@ -276,76 +269,66 @@ def test_restore_params_uses_exact_values_and_continues_after_failure(
 def test_timed_out_parameter_write_finishes_before_recovery_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """写超时后恢复等待协程收尾，不能让迟到的置零覆盖恢复值。"""
+    """写超时后恢复等待前序同步调用收尾，不能让迟到的置零覆盖恢复值。"""
     from airdrop.runtime import sitl_operations
     from airdrop.telemetry._operations import OperationGate
 
-    class LoopThread:
-        def __init__(self) -> None:
-            self.loop = asyncio.new_event_loop()
-            self.errors: list[dict[str, Any]] = []
-            self.loop.set_exception_handler(lambda _loop, context: self.errors.append(context))
-            self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-            self.thread.start()
+    class CommandThread:
+        """最小单线程命令执行器，模拟纯同步 MavsdkThread.submit。"""
 
-        def submit(self, coro: Any) -> concurrent.futures.Future[Any]:
-            future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-            future.add_done_callback(self._consume)
+        def __init__(self) -> None:
+            self._queue: queue.Queue[
+                tuple[Callable[[], Any], concurrent.futures.Future[Any]] | None
+            ] = queue.Queue()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+        def _run(self) -> None:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                fn, future = item
+                try:
+                    future.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 - 将后台调用异常传回 Future
+                    future.set_exception(exc)
+
+        def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
+            future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            self._queue.put((fn, future))
             return future
 
-        @staticmethod
-        def _consume(future: concurrent.futures.Future[Any]) -> None:
-            with contextlib.suppress(Exception):
-                future.result()
-
         def close(self) -> None:
-            async def cancel_pending() -> None:
-                current = asyncio.current_task()
-                tasks = [
-                    task
-                    for task in asyncio.all_tasks(self.loop)
-                    if task is not current and not task.done()
-                ]
-                for task in tasks:
-                    task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-
-            asyncio.run_coroutine_threadsafe(cancel_pending(), self.loop).result(timeout=1)
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join(timeout=1)
-            assert not self.thread.is_alive(), "测试事件循环未能退出"
-            self.loop.close()
-            assert not self.errors, f"事件循环出现未处理异常：{self.errors!r}"
+            self._queue.put(None)
+            self._thread.join(timeout=1.0)
+            assert not self._thread.is_alive(), "测试命令线程未能退出"
 
     class Param:
         def __init__(self) -> None:
             self.value = 6
             self.entered = threading.Event()
-            self.finish_cancelled_write = asyncio.Event()
-            self.cancelled_write_finished = threading.Event()
+            self.finish_write = threading.Event()
+            self.write_finished = threading.Event()
             self.writes: list[int] = []
 
-        async def get_param_int(self, _name: str) -> int:
+        def get_param_int(self, _name: str) -> int:
             return self.value
 
-        async def set_param_int(self, _name: str, value: int) -> None:
+        def set_param_int(self, _name: str, value: int) -> None:
             self.writes.append(value)
             if value == 0:
                 self.entered.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    await self.finish_cancelled_write.wait()
-                    self.value = value
-                    self.cancelled_write_finished.set()
-                    raise
+                self.finish_write.wait(timeout=2.0)
+                self.value = value
+                self.write_finished.set()
+                return
             self.value = value
 
-    class Thread(LoopThread):
+    class Thread(CommandThread):
         def __init__(self) -> None:
             super().__init__()
-            self._gate = OperationGate()
+            self._operation_gate = OperationGate()
             self.param = Param()
             self.drone = type("Drone", (), {"param": self.param})()
 
@@ -375,13 +358,13 @@ def test_timed_out_parameter_write_finishes_before_recovery_write(
             sitl_operations.restore_params(thread, {"NAV_DLL_ACT": 6})
         assert thread.param.writes == [0], "前序写入未收尾时不能提交恢复写"
 
-        thread.loop.call_soon_threadsafe(thread.param.finish_cancelled_write.set)
-        assert thread.param.cancelled_write_finished.wait(1)
+        thread.param.finish_write.set()
+        assert thread.param.write_finished.wait(1)
         sitl_operations.restore_params(thread, {"NAV_DLL_ACT": 6})
         assert thread.param.writes == [0, 6]
         assert thread.param.value == 6
     finally:
-        thread.loop.call_soon_threadsafe(thread.param.finish_cancelled_write.set)
+        thread.param.finish_write.set()
         caller.join(timeout=1)
         assert not caller.is_alive(), "参数写入调用线程未退出"
         thread.close()

@@ -45,7 +45,7 @@ dev = [
 requires-dist = [
     { name = "av", specifier = ">=19.0.2" },
     { name = "imageio-ffmpeg" },
-    { name = "mavsdk" },
+    { name = "mavsdk", specifier = ">=4.3.0" },
     { name = "numpy" },
     { name = "onnx", marker = "extra == 'trt'", specifier = ">=1.23.0" },
     { name = "opencv-python", specifier = ">=5.1.0.95" },
@@ -473,27 +473,6 @@ wheels = [
 ]
 
 [[package]]
-name = "grpcio"
-version = "1.83.0"
-source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
-dependencies = [
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/0c/98/304898ac4e04e2d5e4e4c2eadc178b1f2a16d5f4bc2f91306c87d64680b9/grpcio-1.83.0.tar.gz", hash = "sha256:7674587248fbbb2ac6e4eecf83a8a0f3d91a928f941de571acfd3a2f007fbc24", size = 13428824, upload-time = "2026-07-23T15:20:37.759Z" }
-wheels = [
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/9c/60/f2cca8147ea213d3e43ae9158d03ad04e020fdf32ff027253e1fe93f921d/grpcio-1.83.0-cp314-cp314-linux_armv7l.whl", hash = "sha256:3f351629f6ae16ecc0ec3553e586a6763ffd9f6114044286d0cbec3e09241bfa", size = 6305607, upload-time = "2026-07-23T15:20:15.353Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d0/ab/d3874931d123a95e83a3ebf8aa04537988fb62425cedb8bf3cefc5ad41b2/grpcio-1.83.0-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:d05ff664100d429335b93c91b8b34ddf9e94a112205e7fa06dede309e44a4e4c", size = 12166617, upload-time = "2026-07-23T15:20:17.435Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/92/ff/6f18f9426b69306f4e00a9add3b0ee2748da8aad53836ef80cab0d62d04f/grpcio-1.83.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:7936f2a56cf04f6514705c0fedf400971de01b6aa1719327e4718f410a765e2b", size = 6880213, upload-time = "2026-07-23T15:20:19.98Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/70/21/706d1147c6b93b98f179240c13991fbcc56880eba0c868abb1ad40d8a0a6/grpcio-1.83.0-cp314-cp314-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:b0a0be840e51b6b7ee9df9269770faf77bdf4b771053c257c21d12bad607714c", size = 7618335, upload-time = "2026-07-23T15:20:22.161Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/74/04/1a8443c889115ec9e213a213e86bc93a71ee9088027e5befa09aaa0edd9d/grpcio-1.83.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:009667eaf3dcd5224c713589cdc98e7ca4ed0ff0b61132c6b276e930eb83a2df", size = 7043416, upload-time = "2026-07-23T15:20:24.209Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/86/c6/94e0fee5b12bc1da1370185b680988db6f739d19b42d9959db01a7ea50bf/grpcio-1.83.0-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:bb669918fd88936b15599caff4160a77ab74bdeb25f2231f6e45b61282d6107b", size = 7583253, upload-time = "2026-07-23T15:20:26.313Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/a0/97/de1ccb671fb85575bc5192faedf9ecdbdf5b390d2e6584dcf552bcbd370e/grpcio-1.83.0-cp314-cp314-musllinux_1_2_i686.whl", hash = "sha256:c19b454d3d3f28db81f2c7c4dbaee96e7f6fd149721733ffe79d6bc530f17404", size = 8605102, upload-time = "2026-07-23T15:20:28.437Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/17/0f/0e0ec749a7034ffcbaa050e39779872950ead90c22e7e0116be3f28b2b46/grpcio-1.83.0-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:61007cd08640abc5c54547ee32505474c482cd733a53cb87551ea81faa6350af", size = 7979826, upload-time = "2026-07-23T15:20:31.182Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/83/fa/c3fda157287f64bc65acee6c5aa90c41acf9e0d3a8e69a265eecff6d00a1/grpcio-1.83.0-cp314-cp314-win32.whl", hash = "sha256:32e11c37f5285b0c6fa3042c05fe06903696689749833fc64e67dec71b9bbe33", size = 4471765, upload-time = "2026-07-23T15:20:33.195Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/a1/00/b1b26431c9d54eee11724fd6e5585473a2ed47fbc1fb95e5204906a642ce/grpcio-1.83.0-cp314-cp314-win_amd64.whl", hash = "sha256:2bb48cb5e6dd005ca12b89ce4b6ac0b48ff3112c747542ee7986ef611a8ca6d9", size = 5298932, upload-time = "2026-07-23T15:20:35.48Z" },
-]
-
-[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -689,22 +668,16 @@ wheels = [
 
 [[package]]
 name = "mavsdk"
-version = "3.17.2"
+version = "4.3.0"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
-dependencies = [
-    { name = "grpcio" },
-    { name = "protobuf" },
-]
 wheels = [
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/38/42/bf38eb788ed238dbfe0b54e2a3c8c6e73ca227bf48abf61171c6cf06162f/mavsdk-3.17.2-py3-none-linux_armv6l.whl", hash = "sha256:90ac3826e37dd70f5fdeea4c2d60b3681c22a54e78162d87955313f3deb77083", size = 16588500, upload-time = "2026-07-22T08:19:46.616Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/45/9e/567b2957c1d12e15edf0837fbfcdbd43f139ca32490d848a095bbc55c3f3/mavsdk-3.17.2-py3-none-linux_armv7l.whl", hash = "sha256:1aa441c7c290c4e1df5cb43376aa776194ea80004ef156826dd60c5d8b13f2c0", size = 16588546, upload-time = "2026-07-22T08:19:43.234Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/9c/91/2005f11804d277a4b599e97bef9c5021c949079ac2c992e5d4f44e304e3f/mavsdk-3.17.2-py3-none-macosx_13_0_x86_64.whl", hash = "sha256:24c40b9f9fa0ce5cea4c05d300cafbb21dfc1483da7518de77c15356112f2c97", size = 12221440, upload-time = "2026-07-22T08:19:53.168Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/10/38/da962106d56d68e9290390ec7e1fbfa6d6914580c11673a89d0a8406241d/mavsdk-3.17.2-py3-none-macosx_14_0_arm64.whl", hash = "sha256:0247c9dcc0d4390b8734358ded178764efa4b83c304cb2f77162758b29cd6f57", size = 11684503, upload-time = "2026-07-22T08:19:48.707Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/73/b6/72dc4499cb7172665c1e0c3af0b18f5d0ca0160b810c1e05ea6668dd5488/mavsdk-3.17.2-py3-none-manylinux1_x86_64.manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:78ac2402306022bb6000e1fa02dfe4af7a634c803d4ca90673b1c7918a23c937", size = 15246122, upload-time = "2026-07-22T08:20:01.196Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/c0/b3/2b177c2350bbc0785bc3a74f770cfc7cdc134128ad566a4f759631b4e549/mavsdk-3.17.2-py3-none-manylinux2014_aarch64.whl", hash = "sha256:99e58f26705127986fa5e1358e3688aa4e4f8d006e719d2d39179d03368039f8", size = 18233585, upload-time = "2026-07-22T08:19:47.112Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/fb/3e/843a6bba46b3d442b870c02186003c27c1f7cbe57d9abcf4df35f855f6ba/mavsdk-3.17.2-py3-none-win32.whl", hash = "sha256:a5bb3618b044820c679f62a4d2b5b1fd4029c2145f53fd3ed80a62bf6768e8e2", size = 14342433, upload-time = "2026-07-22T08:20:16.778Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/47/4e/6bbd365a6119be77d93d7d61d7f3bb54faa8cc026ddc4471fe204b652e80/mavsdk-3.17.2-py3-none-win_amd64.whl", hash = "sha256:b613775dbf9324b542e29814f530a5e361cad0234304cb48fe56da4054642fc1", size = 14342433, upload-time = "2026-07-22T08:20:23.647Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/6b/81/209201c6e2420cc27c377b3bc6e38b7880af19ba8e93f15e082cd7554705/mavsdk-3.17.2-py3-none-win_arm64.whl", hash = "sha256:727b2047e326d64e698bfccb8ca77f7eaada0d4b4d562b57d7e7ac55fa579ac1", size = 14342433, upload-time = "2026-07-22T08:20:10.977Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/9f/8a/ab5e6bec770a998e31f4123f06f383cb66575e309bc227f05b5b20b49af7/mavsdk-4.3.0-cp38-abi3-macosx_15_0_arm64.whl", hash = "sha256:d82177e642155ef0f34d6870f9f3bf4a274810057b3a5dde1c55b8ef54e550ec", size = 5700333, upload-time = "2026-11-27T02:29:07.995Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4c/2e/e8489a54a0283de20ee6ab229c9458f588018775a0799b880154d822608e/mavsdk-4.3.0-cp38-abi3-macosx_15_0_x86_64.whl", hash = "sha256:14a133cb3bd8b6ef969ad299402d193195ef0f26c3c7c650b194b11dba3c4ce1", size = 5475869, upload-time = "2026-11-27T02:29:10.066Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/7e/79/79e6d1c156c2fe7fbf0e9fbeee945514a9a4d6b125c3a03c22751e12c341/mavsdk-4.3.0-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:52a4bc6068c91103d064dd51aeb503d1bd6e586afe3040ca943713619711262e", size = 6581426, upload-time = "2026-11-27T02:29:12.423Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/17/f4/24b05379e55af2fb7c899a58d10936a28caef0ffe2f7da6190a21fc6daab/mavsdk-4.3.0-cp38-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:7e30270ab773e17ac33380d12168973a276b6049a93ac11e6702fc9ae267de21", size = 6614214, upload-time = "2026-11-27T02:29:14.358Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4d/70/7d8432d04c319ca0706850a76815fdf9164b441b27791d2a8de074df8865/mavsdk-4.3.0-cp38-abi3-win32.whl", hash = "sha256:0c242908c9823b89f4546f8da6e02856e25bcbf6556e9ce9f462050cb002fdaf", size = 5896543, upload-time = "2026-11-27T02:29:16.422Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8b/8a/d5dcfc6b38c52c701db7938755d201318a8c7ba3d58bd4b5a4996d13f0ce/mavsdk-4.3.0-cp38-abi3-win_amd64.whl", hash = "sha256:ee26a5538cba52e3eb08245219f63384d7614beb8e71db9f141cbfda7539f0ab", size = 6787365, upload-time = "2026-11-27T02:29:18.396Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/28/c5/b61a8c5f1644383a624a11547a16790c55a30b0d896ea33a36e7dbe5175a/mavsdk-4.3.0-cp38-abi3-win_arm64.whl", hash = "sha256:24a954402e492684aa299bb9642a0aab9a14af0bab82cdc20ca52958bb1c1d0e", size = 6922303, upload-time = "2026-11-27T02:29:21.324Z" },
 ]
 
 [[package]]

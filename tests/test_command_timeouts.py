@@ -1,106 +1,91 @@
+"""同步命令门控、超时取消与状态未知锁存回归测试。"""
+
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
-import contextlib
+import queue
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from mavsdk.action import ActionError, ActionResult
+from mavsdk.plugins.action import ActionError, ActionResult
 
+from airdrop.mission.items import MissionItem
 from airdrop.telemetry._operations import OperationTimeout, get_operation_gate
 from airdrop.telemetry.controller import ControllerError, DroneController
 from airdrop.telemetry.mavsdk_thread import MavsdkThread
 from airdrop.telemetry.models import Command
 
 
-class LoopThread:
-    """离线真实事件循环线程，模拟 MAVSDK 的 submit 接口。"""
+class CommandThread:
+    """离线单线程同步命令执行器，模拟 MAVSDK 线程的 ``submit`` 接口。"""
 
     def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self.errors: list[dict[str, Any]] = []
+        self._queue: queue.Queue[
+            tuple[Callable[[], Any], concurrent.futures.Future[Any]] | None
+        ] = queue.Queue()
         self.drone: Any = None
-        self.loop.set_exception_handler(lambda _loop, context: self.errors.append(context))
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread = threading.Thread(target=self._run, name="test-cmd-thread", daemon=True)
         self.thread.start()
 
-    def submit(self, coro: Any) -> concurrent.futures.Future[Any]:
-        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        # 显式取回后台异常，避免测试通过但事件循环吞报错。
-        future.add_done_callback(self._consume)
-        return future
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, future = item
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # noqa: BLE001 - 将执行线程异常回传给 Future
+                future.set_exception(exc)
 
-    @staticmethod
-    def _consume(future: concurrent.futures.Future[Any]) -> None:
-        with contextlib.suppress(Exception):
-            future.result()
+    def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
+        future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        self._queue.put((fn, future))
+        return future
 
     def require_drone(self) -> Any:
         return self.drone
 
     def close(self) -> None:
-        async def cancel_pending() -> None:
-            current = asyncio.current_task()
-            tasks = [
-                task
-                for task in asyncio.all_tasks(self.loop)
-                if task is not current and not task.done()
-            ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=0.5)
-
-        asyncio.run_coroutine_threadsafe(cancel_pending(), self.loop).result(timeout=1)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=1)
-        assert not self.thread.is_alive(), "测试事件循环未能在期限内退出"
-        self.loop.close()
-        assert not self.errors, f"事件循环出现未处理异常：{self.errors!r}"
+        self._queue.put(None)
+        self.thread.join(timeout=1.0)
+        assert not self.thread.is_alive(), "测试命令线程未能在期限内退出"
 
 
 class BlockingAction:
-    """可控的异步假动作；收尾也等待异步门闩，不阻塞事件循环。"""
+    """可控的同步阻塞假动作，用于验证超时门控、排空与恢复串行化。"""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
-        self.cleanup_entered = threading.Event()
-        self.cleanup_finished = threading.Event()
+        self.release_hold = threading.Event()
+        self.hold_finished = threading.Event()
         self.rtl_entered = threading.Event()
-        self.cancel_count = 0
-        self.release_cleanup = asyncio.Event()
 
-    async def hold(self) -> None:
+    def hold(self) -> None:
         self.entered.set()
         try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            self.cancel_count += 1
-            raise
+            self.release_hold.wait(timeout=5.0)
         finally:
-            self.cleanup_entered.set()
-            await self.release_cleanup.wait()
-            self.cleanup_finished.set()
+            self.hold_finished.set()
 
-    async def return_to_launch(self) -> None:
+    def return_to_launch(self) -> None:
         self.rtl_entered.set()
 
 
-def test_timeout_cancels_task_and_queued_recovery_cannot_run_late() -> None:
-    """超时取消真实 task；收尾未结束时恢复动作超时后不能迟到下发。"""
-    thread = LoopThread()
+def test_timeout_waits_real_completion_and_queued_recovery_cannot_run_late() -> None:
+    """前序阻塞调用未返回前，排空必须等待且超时的恢复动作不得迟到下发。"""
+    thread = CommandThread()
     action = BlockingAction()
     releases: list[int] = []
 
     class Gripper:
-        async def release(self, instance: int) -> None:
+        def release(self, instance: int) -> None:
             releases.append(instance)
 
-    thread.drone = type("Drone", (), {"action": action})()
-    thread.drone.gripper = Gripper()
+    thread.drone = SimpleNamespace(action=action, gripper=Gripper())
     controller = DroneController(cast(Any, thread), timeout=0.08)
     recover_result: concurrent.futures.Future[Exception | None] = concurrent.futures.Future()
 
@@ -115,108 +100,182 @@ def test_timeout_cancels_task_and_queued_recovery_cannot_run_late() -> None:
     try:
         with pytest.raises(ControllerError, match="结果未知|内没有结果|超时"):
             controller.hold()
-        assert action.entered.wait(1), "hold 协程没有启动"
-        assert action.cleanup_entered.wait(1), "超时后没有取消并进入 finally"
+        assert action.entered.wait(1.0), "hold 未进入执行线程"
 
         drain_started = threading.Event()
         drained = threading.Event()
 
         def drain_controller() -> None:
             drain_started.set()
-            controller.wait_pending(timeout=1)
+            controller.wait_pending(timeout=1.0)
             drained.set()
 
         drainer = threading.Thread(target=drain_controller, daemon=True)
         drainer.start()
-        assert drain_started.wait(1)
-        assert not drained.wait(0.02), "桥接调用超时不能冒充异步finally收尾"
+        assert drain_started.wait(1.0)
+        assert not drained.wait(0.02), "调用方超时后未返回的同步调用不能冒充已收尾"
 
         caller = threading.Thread(target=try_recover, daemon=True)
         caller.start()
-        failure = recover_result.result(timeout=1)
+        failure = recover_result.result(timeout=1.0)
         assert isinstance(failure, ControllerError)
-        assert action.cancel_count == 1, "等待收尾超时不能重复取消旧 task"
-        assert not action.rtl_entered.is_set(), "旧协程收尾期间不能执行恢复动作"
+        assert not action.rtl_entered.is_set(), "前序调用阻塞期间不能执行恢复动作"
 
-        # 即使前序 finally 随后结束，已超时的排队恢复也不得被延迟执行。
-        thread.loop.call_soon_threadsafe(action.release_cleanup.set)
-        assert action.cleanup_finished.wait(1), "异步 finally 未能完成"
-        assert drained.wait(1), "门控排空没有等待到包装协程真实结束"
-        drainer.join(timeout=1)
+        # 前序调用随后返回时，已超时的恢复请求也不得被迟到执行。
+        action.release_hold.set()
+        assert action.hold_finished.wait(1.0), "阻塞调用未能按测试门闩返回"
+        assert drained.wait(1.0), "wait_pending 未等待到同步调用真实结束"
+        drainer.join(timeout=1.0)
         assert not drainer.is_alive()
-        caller.join(timeout=1)
+        caller.join(timeout=1.0)
         assert not caller.is_alive()
         assert not action.rtl_entered.is_set(), "超时退出的恢复动作被迟到下发"
 
-        # 未知状态允许新的显式恢复动作；它只在前序 finally 完成后执行。
+        # 未知状态允许新的显式恢复动作，但不解除对后续普通变更动作的锁存。
         controller.rtl()
         assert action.rtl_entered.is_set()
         with pytest.raises(ControllerError, match="未知|确认"):
             controller.gripper_release()
         assert releases == [], "恢复动作不应清除远端状态未知锁存"
     finally:
-        thread.loop.call_soon_threadsafe(action.release_cleanup.set)
+        action.release_hold.set()
+        thread.close()
+
+
+def test_on_cancel_called_once_and_wait_idle_waits_for_blocking_call() -> None:
+    """超时仅触发一次 ``on_cancel`` 钩子，且 ``wait_idle`` 必须等待底层调用真实返回。"""
+    thread = CommandThread()
+    gate = get_operation_gate(thread)
+    entered = threading.Event()
+    cancel_seen = threading.Event()
+    release_op = threading.Event()
+    op_finished = threading.Event()
+    cancel_count = 0
+
+    def blocking_op() -> str:
+        entered.set()
+        try:
+            release_op.wait(timeout=5.0)
+            return "ok"
+        finally:
+            op_finished.set()
+
+    def on_cancel() -> None:
+        nonlocal cancel_count
+        cancel_count += 1
+        cancel_seen.set()
+
+    try:
+        with pytest.raises(OperationTimeout, match="超时|没有结果"):
+            gate.run(
+                thread.submit,
+                blocking_op,
+                timeout=0.05,
+                label="阻塞操作",
+                mutating=True,
+                on_cancel=on_cancel,
+            )
+        assert entered.wait(1.0)
+        assert cancel_seen.wait(1.0), "超时后应触发 on_cancel 钩子"
+        assert cancel_count == 1
+
+        # 再次等待收尾超时时，不得重复触发前序操作的 on_cancel。
+        with pytest.raises(OperationTimeout, match="前序|收尾|超时"):
+            gate.run(
+                thread.submit,
+                lambda: None,
+                timeout=0.04,
+                label="后续恢复",
+                mutating=True,
+                recovery=True,
+            )
+        assert cancel_count == 1, "后续等待超时不应重复调用前序 on_cancel"
+
+        idle_done = threading.Event()
+
+        def waiter() -> None:
+            gate.wait_idle(timeout=1.0)
+            idle_done.set()
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        assert not idle_done.wait(0.03), "on_cancel 不得伪造操作已完成"
+
+        release_op.set()
+        assert op_finished.wait(1.0)
+        assert idle_done.wait(1.0), "底层调用返回后 wait_idle 必须立即放行"
+        t.join(timeout=1.0)
+        assert not t.is_alive()
+    finally:
+        release_op.set()
         thread.close()
 
 
 def test_cancellation_resistant_operation_blocks_recovery_until_it_finishes() -> None:
-    """协程吞掉取消后仍在运行时，gate 继续阻止恢复动作。"""
-    thread = LoopThread()
+    """传输取消钩子返回后底层上传仍在阻塞时，gate 继续阻止恢复动作直到其返回。"""
+    thread = CommandThread()
     cancel_seen = threading.Event()
     operation_finished = threading.Event()
     recovery_entered = threading.Event()
-    finish_operation = asyncio.Event()
+    finish_operation = threading.Event()
+    cancel_calls = 0
 
-    class ResistantAction:
-        async def hold(self) -> None:
+    class ResistantMissionRaw:
+        def upload_mission(self, _items: Any) -> None:
             try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancel_seen.set()
-                await finish_operation.wait()
+                finish_operation.wait(timeout=5.0)
+            finally:
                 operation_finished.set()
 
-        async def return_to_launch(self) -> None:
+        def cancel_mission_upload(self) -> None:
+            nonlocal cancel_calls
+            cancel_calls += 1
+            cancel_seen.set()
+
+    class Action:
+        def return_to_launch(self) -> None:
             recovery_entered.set()
 
-    thread.drone = type("Drone", (), {"action": ResistantAction()})()
+    thread.drone = SimpleNamespace(mission_raw=ResistantMissionRaw(), action=Action())
     first = DroneController(cast(Any, thread), timeout=0.08)
     second = DroneController(cast(Any, thread), timeout=0.08)
     try:
         with pytest.raises(ControllerError, match="结果未知|内没有结果|超时"):
-            first.hold()
-        assert cancel_seen.wait(1), "超时未向运行中的协程请求取消"
+            first.upload_mission((MissionItem.waypoint(47.0, 8.0, 20.0),))
+        assert cancel_seen.wait(1.0), "上传超时未调用 cancel_mission_upload"
+        assert cancel_calls == 1
 
         with pytest.raises(ControllerError, match="未知|超时|没有结果"):
             second.rtl()
-        assert not recovery_entered.is_set(), "忽略取消的旧操作仍在运行时下发了 RTL"
+        assert not recovery_entered.is_set(), "旧操作仍在阻塞运行时下发了 RTL"
+        assert cancel_calls == 1, "等待前序收尾超时不得重复取消"
 
-        thread.loop.call_soon_threadsafe(finish_operation.set)
-        assert operation_finished.wait(1), "忽略取消的协程未按测试门闩结束"
+        finish_operation.set()
+        assert operation_finished.wait(1.0), "阻塞上传未按测试门闩结束"
         second.rtl()
         assert recovery_entered.is_set()
     finally:
-        thread.loop.call_soon_threadsafe(finish_operation.set)
+        finish_operation.set()
         thread.close()
 
 
 def test_query_sdk_timeout_does_not_poison_mutating_actions() -> None:
     """查询本身收到 SDK TimeoutError 后，可继续执行普通动作。"""
-    thread = LoopThread()
+    thread = CommandThread()
     hold_entered = threading.Event()
 
     class Action:
-        async def hold(self) -> None:
+        def hold(self) -> None:
             hold_entered.set()
 
-        async def return_to_launch(self) -> None:
+        def return_to_launch(self) -> None:
             pass
 
     class Telemetry:
-        async def get_gps_global_origin(self) -> Any:
+        def get_gps_global_origin(self) -> Any:
             raise TimeoutError("SDK 查询超时")
 
-    thread.drone = type("Drone", (), {"action": Action(), "telemetry": Telemetry()})()
+    thread.drone = SimpleNamespace(action=Action(), telemetry=Telemetry())
     controller = DroneController(cast(Any, thread), timeout=0.5)
     try:
         assert controller.request_origin() is None
@@ -228,26 +287,22 @@ def test_query_sdk_timeout_does_not_poison_mutating_actions() -> None:
 
 def test_send_command_and_controller_share_thread_gate() -> None:
     """send_command 排队在 controller 的未收尾操作后，超时后不得迟到下发。"""
-    loop_thread = LoopThread()
+    worker = CommandThread()
     altitude_calls: list[float] = []
 
-    async def set_takeoff_altitude(altitude_m: float) -> None:
-        altitude_calls.append(altitude_m)
-
     class CommandAction(BlockingAction):
-        async def set_takeoff_altitude(self, altitude_m: float) -> None:
-            await set_takeoff_altitude(altitude_m)
+        def set_takeoff_altitude(self, altitude_m: float) -> None:
+            altitude_calls.append(altitude_m)
 
     action = CommandAction()
     sdk_thread = MavsdkThread(reconnect=False)
-    sdk_thread._loop = loop_thread.loop
-    sdk_thread._drone = cast(Any, type("Drone", (), {"action": action})())
-    sdk_thread.submit = loop_thread.submit  # type: ignore[method-assign]
+    sdk_thread._drone = cast(Any, SimpleNamespace(action=action))
+    sdk_thread.submit = worker.submit  # type: ignore[method-assign]
     controller = DroneController(sdk_thread, timeout=0.06)
     try:
         with pytest.raises(ControllerError, match="结果未知|超时|没有结果"):
             controller.hold()
-        assert action.cleanup_entered.wait(1)
+        assert action.entered.wait(1.0)
 
         result = sdk_thread.send_command(
             Command("set_takeoff_altitude", {"altitude_m": 42.0}), timeout=0.06
@@ -255,36 +310,36 @@ def test_send_command_and_controller_share_thread_gate() -> None:
         assert not result.success
         assert altitude_calls == [], "等待 controller 收尾超时的指令不应被提交"
 
-        loop_thread.loop.call_soon_threadsafe(action.release_cleanup.set)
-        assert action.cleanup_finished.wait(1)
-        # 让事件循环处理完已经排队的回调，再确认没有被超时指令迟到调用。
-        loop_thread.submit(asyncio.sleep(0)).result(timeout=1)
+        action.release_hold.set()
+        assert action.hold_finished.wait(1.0)
+        # 排空命令线程中已有工作项，确认没有迟到调用。
+        worker.submit(lambda: None).result(timeout=1.0)
         assert altitude_calls == []
     finally:
-        loop_thread.loop.call_soon_threadsafe(action.release_cleanup.set)
-        loop_thread.close()
+        action.release_hold.set()
+        worker.close()
 
 
 def test_sdk_timeout_on_mutation_latches_unknown_result() -> None:
-    """MAVSDK 自身 TIMEOUT 不是调用方 deadline，仍锁存变更结果未知。"""
-    thread = LoopThread()
+    """MAVSDK 4.x 自身 TIMEOUT 结果不是调用方 deadline，仍锁存变更结果未知。"""
+    thread = CommandThread()
     releases: list[int] = []
 
     class SdkTimeout(RuntimeError):
-        _result = SimpleNamespace(result=SimpleNamespace(name="TIMEOUT"))
+        result = SimpleNamespace(name="TIMEOUT")
 
     class Action:
-        async def hold(self) -> None:
+        def hold(self) -> None:
             raise SdkTimeout("插件超时")
 
-        async def return_to_launch(self) -> None:
+        def return_to_launch(self) -> None:
             pass
 
     class Gripper:
-        async def release(self, instance: int) -> None:
+        def release(self, instance: int) -> None:
             releases.append(instance)
 
-    thread.drone = type("Drone", (), {"action": Action(), "gripper": Gripper()})()
+    thread.drone = SimpleNamespace(action=Action(), gripper=Gripper())
     controller = DroneController(cast(Any, thread), timeout=0.5)
     try:
         with pytest.raises(ControllerError, match="SDK 调用超时|TIMEOUT"):
@@ -296,56 +351,56 @@ def test_sdk_timeout_on_mutation_latches_unknown_result() -> None:
         thread.close()
 
 
-def test_submit_failure_closes_wrapper_and_gate_remains_usable() -> None:
-    """submit 拒绝任务时关闭惰性 wrapper，随后仍可正常提交。"""
+def test_submit_failure_leaves_gate_usable_without_running_factory() -> None:
+    """submit 拒绝任务时不执行 factory 且清空在途状态，随后仍可正常提交。"""
     factory_calls: list[str] = []
-    loop_thread = LoopThread()
+    worker = CommandThread()
 
     class FailedSubmitThread:
         def __init__(self) -> None:
             self.fail_submit = True
-            self.wrappers: list[Any] = []
+            self.submitted: list[Callable[[], Any]] = []
 
-        def submit(self, _coro: Any) -> concurrent.futures.Future[Any]:
-            self.wrappers.append(_coro)
+        def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
+            self.submitted.append(fn)
             if self.fail_submit:
-                raise RuntimeError("loop 已关闭")
-            return loop_thread.submit(_coro)
+                raise RuntimeError("命令线程已关闭")
+            return worker.submit(fn)
 
         def require_drone(self) -> Any:
             return SimpleNamespace(action=SimpleNamespace(hold=hold))
 
-    async def hold() -> None:
+    def hold() -> None:
         factory_calls.append("called")
 
     thread = FailedSubmitThread()
     controller = DroneController(cast(Any, thread), timeout=0.5)
     try:
-        with pytest.raises(ControllerError, match="loop 已关闭"):
+        with pytest.raises(ControllerError, match="命令线程已关闭"):
             controller.hold()
         assert factory_calls == []
-        assert len(thread.wrappers) == 1
-        assert thread.wrappers[0].cr_frame is None, "submit 失败后 wrapper 应已关闭"
+        assert len(thread.submitted) == 1
+        assert callable(thread.submitted[0])
 
         thread.fail_submit = False
         controller.hold()
         assert factory_calls == ["called"], "失败提交后 gate 应允许后续正常操作"
     finally:
-        loop_thread.close()
+        worker.close()
 
 
 def test_nested_transaction_uses_outer_deadline() -> None:
-    """复合调用内层 RPC 继承外层剩余预算，不重置整个 timeout。"""
-    thread = LoopThread()
+    """复合调用内层操作继承外层剩余预算，不重置整个 timeout。"""
+    thread = CommandThread()
     gate = get_operation_gate(thread)
     submits: list[bool] = []
 
-    def submit(coro: Any) -> concurrent.futures.Future[Any]:
+    def submit(fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
         submits.append(True)
-        return thread.submit(coro)
+        return thread.submit(fn)
 
-    async def operation() -> None:
-        await asyncio.Event().wait()
+    def operation() -> None:
+        threading.Event().wait(1.0)
 
     try:
         with gate.transaction(0.03, "外层事务"):
@@ -355,16 +410,16 @@ def test_nested_transaction_uses_outer_deadline() -> None:
                     submit,
                     operation,
                     timeout=1.0,
-                    label="内层 RPC",
+                    label="内层调用",
                     mutating=True,
                 )
-        assert submits == [], "共享截止时间已耗尽后不应提交内层 RPC"
+        assert submits == [], "共享截止时间已耗尽后不应提交内层调用"
     finally:
         thread.close()
 
 
 def test_mavsdk_submit_passes_remaining_budget_to_start() -> None:
-    """submit 把复合调用的剩余预算传给慢 start，耗尽后不调度 RPC。"""
+    """submit 把复合调用的剩余预算传给慢 start，耗尽后不调度操作。"""
     sdk_thread = MavsdkThread(reconnect=False)
     gate = get_operation_gate(sdk_thread)
     start_budgets: list[float] = []
@@ -376,7 +431,7 @@ def test_mavsdk_submit_passes_remaining_budget_to_start() -> None:
 
     sdk_thread.start = slow_start  # type: ignore[method-assign]
 
-    async def operation() -> None:
+    def operation() -> None:
         factory_calls.append(True)
 
     with (
@@ -392,35 +447,35 @@ def test_mavsdk_submit_passes_remaining_budget_to_start() -> None:
         )
     assert len(start_budgets) == 1
     assert 0 < start_budgets[0] <= 0.03
-    assert factory_calls == [], "start 耗尽预算后不能将 RPC 排入事件循环"
+    assert factory_calls == [], "start 耗尽预算后不能将操作排入命令线程"
 
 
 def test_timeout_before_wrapper_starts_does_not_call_factory_when_later_scheduled() -> None:
-    """submit 暂存 wrapper 后调用方超时，迟到调度必须跳过 factory。"""
-    loop_thread = LoopThread()
+    """submit 暂存工作项后调用方超时，迟到调度必须跳过 factory。"""
+    worker = CommandThread()
     hold_calls: list[str] = []
     rtl_calls: list[str] = []
 
     class Action:
-        async def hold(self) -> None:
+        def hold(self) -> None:
             hold_calls.append("hold")
 
-        async def return_to_launch(self) -> None:
+        def return_to_launch(self) -> None:
             rtl_calls.append("rtl")
 
     class DeferredSubmitThread:
         def __init__(self) -> None:
             self.defer = True
-            self.wrappers: list[Any] = []
+            self.submitted: list[Callable[[], Any]] = []
             self.pending: concurrent.futures.Future[Any] | None = None
             self.drone = SimpleNamespace(action=Action())
 
-        def submit(self, coro: Any) -> concurrent.futures.Future[Any]:
+        def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
             if self.defer:
-                self.wrappers.append(coro)
+                self.submitted.append(fn)
                 self.pending = concurrent.futures.Future()
                 return self.pending
-            return loop_thread.submit(coro)
+            return worker.submit(fn)
 
         def require_drone(self) -> Any:
             return self.drone
@@ -430,74 +485,66 @@ def test_timeout_before_wrapper_starts_does_not_call_factory_when_later_schedule
     try:
         with pytest.raises(ControllerError, match="结果未知|超时|没有结果"):
             controller.hold()
-        assert len(thread.wrappers) == 1
+        assert len(thread.submitted) == 1
 
-        # 模拟 submit 已暂存但尚未安排到 loop，之后迟到执行 wrapper。
-        delayed = loop_thread.submit(thread.wrappers[0])
-        delayed.result(timeout=1)
-        assert hold_calls == [], "调用方 deadline 后迟到启动的 wrapper 不得运行 factory"
+        # 模拟 submit 已暂存但尚未执行，超时后迟到执行时必须跳过 factory。
+        delayed = worker.submit(thread.submitted[0])
+        delayed.result(timeout=1.0)
+        assert hold_calls == [], "调用方 deadline 后迟到启动的工作项不得运行 factory"
 
         thread.defer = False
         controller.rtl()
-        assert rtl_calls == ["rtl"], "迟到 wrapper 收尾后应允许恢复动作"
+        assert rtl_calls == ["rtl"], "迟到工作项收尾后应允许恢复动作"
     finally:
         if thread.pending is not None:
             thread.pending.cancel()
-        loop_thread.close()
+        worker.close()
 
 
 def test_action_error_timeout_is_returned_as_unknown_sdk_timeout() -> None:
-    """真实 MAVSDK ActionError(TIMEOUT) 要传播到 send_command 的结果字段。"""
-    loop_thread = LoopThread()
+    """真实 MAVSDK 4.x ActionError(TIMEOUT) 要传播到 send_command 的结果字段。"""
+    worker = CommandThread()
 
     class Action:
-        async def hold(self) -> None:
-            raise ActionError(
-                SimpleNamespace(result=ActionResult.Result.TIMEOUT, result_str="超时"), "fake"
-            )
+        def hold(self) -> None:
+            raise ActionError(ActionResult.TIMEOUT, "fake")
 
     sdk_thread = MavsdkThread(reconnect=False)
-    sdk_thread._loop = loop_thread.loop
     sdk_thread._drone = cast(Any, SimpleNamespace(action=Action()))
-    sdk_thread.submit = loop_thread.submit  # type: ignore[method-assign]
+    sdk_thread.submit = worker.submit  # type: ignore[method-assign]
     try:
         result = sdk_thread.send_command(Command("hold"), timeout=0.5)
         assert not result.success
         assert result.data == {"result_unknown": True, "result": "TIMEOUT"}
     finally:
-        loop_thread.close()
+        worker.close()
 
 
 def test_start_mission_reset_and_start_are_not_interleaved() -> None:
-    """复位 RPC 收尾到启动 RPC 完成期间，另一个控制器不能插入动作。"""
-    loop_thread = LoopThread()
+    """复位调用收尾到启动调用完成期间，另一个控制器不能插入动作。"""
+    worker = CommandThread()
     calls: list[str] = []
     rewind_entered = threading.Event()
-    release_rewind = asyncio.Event()
+    release_rewind = threading.Event()
     competitor_attempting = threading.Event()
 
     class MissionRaw:
-        async def set_current_mission_item(self, _index: int) -> None:
+        def set_current_mission_item(self, _index: int) -> None:
             calls.append("rewind")
             rewind_entered.set()
-            await release_rewind.wait()
+            release_rewind.wait(timeout=5.0)
             calls.append("rewind_done")
 
-    class Mission:
-        async def start_mission(self) -> None:
+        def start_mission(self) -> None:
             calls.append("start")
 
     class Action:
-        async def return_to_launch(self) -> None:
+        def return_to_launch(self) -> None:
             calls.append("rtl")
 
-    loop_thread.drone = type(
-        "Drone",
-        (),
-        {"mission_raw": MissionRaw(), "mission": Mission(), "action": Action()},
-    )()
-    start_controller = DroneController(cast(Any, loop_thread), timeout=1.0)
-    other_controller = DroneController(cast(Any, loop_thread), timeout=1.0)
+    worker.drone = SimpleNamespace(mission_raw=MissionRaw(), action=Action())
+    start_controller = DroneController(cast(Any, worker), timeout=1.0)
+    other_controller = DroneController(cast(Any, worker), timeout=1.0)
     start_result: concurrent.futures.Future[ControllerError | None] = concurrent.futures.Future()
     rtl_result: concurrent.futures.Future[ControllerError | None] = concurrent.futures.Future()
 
@@ -521,20 +568,20 @@ def test_start_mission_reset_and_start_are_not_interleaved() -> None:
     start_caller = threading.Thread(target=start, daemon=True)
     try:
         start_caller.start()
-        assert rewind_entered.wait(1), "未开始复位任务项"
+        assert rewind_entered.wait(1.0), "未开始复位任务项"
         rtl_caller = threading.Thread(target=rtl, daemon=True)
         rtl_caller.start()
-        assert competitor_attempting.wait(1)
-        # 让另一调用进入门控等待后再放行复位 RPC。
+        assert competitor_attempting.wait(1.0)
+        # 让另一调用进入门控等待后再放行复位调用。
         threading.Event().wait(0.02)
-        loop_thread.loop.call_soon_threadsafe(release_rewind.set)
+        release_rewind.set()
 
-        assert start_result.result(timeout=1) is None
-        assert rtl_result.result(timeout=1) is None
-        start_caller.join(timeout=1)
-        rtl_caller.join(timeout=1)
+        assert start_result.result(timeout=1.0) is None
+        assert rtl_result.result(timeout=1.0) is None
+        start_caller.join(timeout=1.0)
+        rtl_caller.join(timeout=1.0)
         assert not start_caller.is_alive() and not rtl_caller.is_alive()
         assert calls == ["rewind", "rewind_done", "start", "rtl"]
     finally:
-        loop_thread.loop.call_soon_threadsafe(release_rewind.set)
-        loop_thread.close()
+        release_rewind.set()
+        worker.close()

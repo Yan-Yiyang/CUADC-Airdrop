@@ -200,8 +200,8 @@
 | `airdrop.config` | `airdrop.video.source`（仅取 `VideoConfig` 与 HM30 默认地址）、`airdrop.perception`/`airdrop.georef`（惰性导入，避免导入环） | 几乎所有模块 |
 | `airdrop.telemetry.models` | 无（纯 dataclass + `time`/`uuid`） | telemetry / video / perception / record / mission |
 | `airdrop.telemetry.broker` | `models` | video.align / record（recorder + replay）/ runtime / tests |
-| `airdrop.telemetry.mavsdk_thread` | `models`、`broker`、mavsdk | runtime；`controller` 通过它下发指令 |
-| `airdrop.telemetry.controller` | `models`、`mavsdk_thread`（经 `submit`）、`mavsdk` 的 `mission_raw`/`mission`/`gripper`/`action` | `mission.runner`（按 `MissionController` 协议） |
+| `airdrop.telemetry.mavsdk_thread` | `models`、`broker`、`_operations`、`_mission_sync`、`_sdk_logging`、`mavsdk`（4.3.0+ 原生 C 绑定） | runtime；`controller` 通过它下发指令 |
+| `airdrop.telemetry.controller` | `models`、`mavsdk_thread`（经 `submit`）、`mavsdk` 的 `mission_raw`/`gripper`/`action` | `mission.runner`（按 `MissionController` 协议） |
 | `airdrop.video.source` | `VideoConfig`（本模块定义）、PyAV 子进程 | `record.replay`（同接口）、runtime |
 | `airdrop.video.align` | `broker`、`VideoFrame`、`AlignConfig` 语义 | `video.buffer.AlignmentWriter`、`record.replay` |
 | `airdrop.video.buffer` | `align.AlignedSample`、cv2/numpy | `perception.pipeline`、`record.recorder` |
@@ -237,15 +237,14 @@
 
 | 组件 | 形态 | 谁创建 | 生命周期 |
 | --- | --- | --- | --- |
-| `MavsdkThread` | **1 个线程**（内部跑独立 asyncio 事件循环 + supervisor 重连循环） | 调用方 `MavsdkThread.from_config(...)` + `.start()` | `.stop()` 显式结束；**必须**保证会话结束释放 `mavsdk_server`（§7 第 1 条） |
-| `mavsdk_server` | **1 个外部进程**（mavsdk 库自己拉起，gRPC 端口固定 50051） | mavsdk 库 | 由 `_release_drone()` 收尾；不显式释放会留僵尸进程 |
+| `MavsdkThread` | **2 个后台线程 + 进程内 C++ 回调线程**：`mavsdk-cmd`（串行执行阻塞控制与查询）与 `mavsdk-supervisor`（建连、重连与周期刷新原点）；遥测通过 MAVSDK 4.x 原生 C 绑定在进程内回调直写 `TelemetryBroker`（不拉起外部服务进程，不占用固定本地控制端口）；会话内按需起 `mission-sync` 只读同步线程 | 调用方 `MavsdkThread.from_config(...)` + `.start()` / `.connect()` | `.stop()` 按序退订 C++ 句柄、停 `MissionSync`、排空在途调用并调用 `mavsdk.destroy()` 确定性释放连接与端口（§7 第 1 条） |
 | `Hm30VideoSource` | **1 个采集线程 + 1 个 PyAV 子进程** | `Hm30VideoSource(config)` 构造时起线程，`.start()` 起流 | `.stop()` 杀子进程并 join 线程 |
 | `AlignmentBuffer` | 无自己的线程：写者是采集线程（经 `AlignmentWriter`），读者是各自线程/主线程 | 调用方 | 随进程 |
 | `PerceptionWorker` | **1 个工作线程 + N 个 OCR 进程**（`ocr_workers`，默认 2） | `.start()` | `.stop()` 停线程并收进程池 |
 | `FlightRecorder` | **2 个写盘线程**（`recorder-frames`、`recorder-telemetry`，daemon） | `.start(broker=…, buffer=…)` | `.stop()` join + 关文件 |
 | `ReplayVideoSource` | **1 个回放线程**（`replay-video`） | `.start()` | `.stop()` |
 | `MissionRunner` | **不自己起线程**：`run()` 是普通循环，`update()` 可单拍驱动 | 调用方 | 调用方决定 |
-| `DroneController` | 无线程：所有指令经 `MavsdkThread.submit` 投到 MAVSDK 线程，再用一把 `RLock` 串行化 | 调用方 | 随进程 |
+| `DroneController` | 无线程：所有指令经共享 `OperationGate` 串行投递至 `MavsdkThread.submit`（`mavsdk-cmd` 线程）执行 | 调用方 | 随进程 |
 
 边界与约定：
 
@@ -265,7 +264,7 @@
 
 ### 3.1 `airdrop.telemetry` —— 遥测与控制
 
-**职责**：把 MAVSDK 的六条遥测流合并成"一份最新飞机状态"，并把任务级动作（上传任务、启动、
+**职责**：把 MAVSDK 原生回调的各条遥测流合并成"一份最新飞机状态"，并把任务级动作（上传任务、启动、
 hold、rtl、投放、查原点）包成同步方法。关键类型：`airdrop.telemetry.models.TelemetrySnapshot`、
 `airdrop.telemetry.broker.TelemetryBroker`、`airdrop.telemetry.mavsdk_thread.MavsdkThread`、
 `airdrop.telemetry.controller.DroneController`。
@@ -279,12 +278,12 @@ TelemetryBroker(history_maxlen: int = 1200, history_interval: float = 0.1)
 | 方法 | 说明 |
 | --- | --- |
 | `get_snapshot` | 最新快照的**副本**（可安全修改） |
-| `get_snapshot_at(timestamp, mode='interpolate')` | 按时间查历史：`interpolate` 范围内线性内插 / 范围外外推，`nearest` 取最近；`mode` 只接受 `SUPPORTED_QUERY_MODES` 里的值 |
+| `get_snapshot_at(timestamp, mode='interpolate')` | 按时间查历史：`interpolate` 范围内线性内插 / 范围外外推，`nearest` 取最近；`mode` 只接受 `SUPPORTED_QUERY_MODES` 里的值（`timesync_*` 等离散/诊断字段不参与线性插值） |
 | `history_span` | 历史覆盖的 `(最早, 最新)`；空历史返回 None |
 | `wait_history_until(timestamp, timeout=None)` | 阻塞直到历史覆盖到该时刻（对齐器用它等遥测追上） |
 | `wait_next_snapshot(timeout=None, predicate=None)` | 阻塞等到满足 `predicate` 的下一条快照 |
 | `subscribe(callback)` / `unsubscribe(callback)` | 新快照推送（回调在**发布线程**里调用，必须快） |
-| `update_local_position_velocity(position_ned, velocity_ned)` 等 `update_*` | 送入一条 MAVSDK 风格的更新，返回合并后的快照 |
+| `update_local_position_velocity(position_ned, velocity_ned)`、`update_timesync_status(status)` 等 `update_*` | 送入一条 MAVSDK 风格的更新，返回合并后的快照 |
 | `publish(snapshot)` | 直接发布一条**完整快照**（保留它自己的 `timestamp`、不节流）——回放用它 |
 | `reset` | 清空快照与历史（重连前调用） |
 
@@ -311,48 +310,74 @@ print(broker.get_snapshot_at(snapshot.timestamp, mode="nearest").north_m)  # 100
 条（默认 1200 条 ≈ 2 分钟）；最新快照与订阅推送不受节流影响。查询用
 `bisect(key=operator.attrgetter("timestamp"))` 直接探测 deque（§7 第 2 条）。
 
-#### 3.1.2 `MavsdkThread`（MAVSDK 工作线程）
+#### 3.1.2 `MavsdkThread`（MAVSDK 原生连接与工作线程）
 
 ```python
-MavsdkThread.from_config(config, *, broker=None, thread_name="mavsdk-thread")
+MavsdkThread.from_config(config, *, broker=None, on_event=None, thread_name="mavsdk-thread")
 MavsdkThread(broker=None, system_address="udpin://0.0.0.0:14540", *,
+             forward_addresses=(), enable_timesync=True,
              connect_timeout=30.0, wait_for_health=False, health_timeout=30.0,
              require_health_for_actions=False, origin_refresh_interval=5.0,
              reconnect=True, reconnect_delay=5.0,
              position_rate_hz=None, position_velocity_ned_rate_hz=None,
-             attitude_rate_hz=None, thread_name="mavsdk-thread")
+             attitude_rate_hz=None, quaternion_rate_hz=None,
+             source_time_alignment=None, on_event=None,
+             thread_name="mavsdk-thread")
 ```
 
-| 方法 | 说明 |
+| 方法 / 属性 | 说明 |
 | --- | --- |
-| `start(timeout=5.0)` / `stop(timeout=5.0)` | 起/停专用事件循环线程（幂等） |
-| `connect(system_address=None, timeout=None)` | 连接飞控并等就绪（同步方法，任意线程可调） |
+| `start(timeout=5.0)` / `stop(timeout=5.0)` | 起/停 `mavsdk-cmd` 命令线程与 `mavsdk-supervisor` 监督线程（幂等）；`stop()` 按序退订 C++ 句柄、停 `MissionSync`、排空在途调用并销毁原生会话 |
+| `connect(system_address=None, timeout=None)` | 启动 `mavsdk-supervisor` 连接飞控并等待就绪（同步方法，任意线程可调），返回当前连接会话对象 |
 | `get_snapshot` / `get_snapshot_at(timestamp, mode='interpolate')` | 线程安全的快捷查询 |
 | `get_gps_global_origin(timeout=10.0)` | 实时查询 NED 原点并写入快照 |
-| `send_command(command, timeout=30.0)` | 发一条 `Command` 并等 `CommandResult` |
-| `submit(coro)` | 把协程调度到 MAVSDK 事件循环，返回 `concurrent.futures.Future` |
-| `require_drone()` | 返回已连接的 `System`；未连接时**抛出** |
+| `send_command(command, timeout=30.0)` | 经共享 `OperationGate` 串行发一条 `Command` 并等 `CommandResult` |
+| `submit(fn)` | 将纯同步可调用对象 `fn: Callable[[], T]` 投递到 `mavsdk-cmd` 线程串行执行，返回 `concurrent.futures.Future` |
+| `require_drone()` | 返回当前已连接的会话对象（持有 `mavsdk`、`system` 及 `telemetry`/`action`/`mission_raw`/`gripper`/`param`/`mavlink_direct` 插件）；未连接时**抛出** |
+| `callback_overflow_count`（只读属性） | 经 `mavsdk.log_subscribe` 监测到的 C++ 回调队列溢出累计次数 |
 
-**6 条核心流**：position / home / position_velocity_ned / attitude_euler /
-attitude_quaternion / gps_global_origin，用 `asyncio.TaskGroup` 并行采集，**任一核心流结束即视为
-断连**，交给 supervisor 重连。`mission_raw` 的任务进度和变化通知由独立同步器管理；
-`telemetry.flight_mode()` 飞行模式仍是可选流，结束或报错只记日志、不影响会话，写入
-`flight_mode`，供状态机确认"真的进了任务模式"。风估计也是可选流（没有它时投放判据按零风
-降级并记一次日志），但它是 MAVSDK `telemetry.wind()`。
+**原生同步/回调架构与核心流**：基于 MAVSDK 4.3.0+ 进程内原生 C 绑定运行（不拉起外部服务进程，
+不占用固定本地控制端口）。`mavsdk-supervisor` 线程负责创建 `Mavsdk` 实例、
+调用 `first_autopilot_async` 等待发现飞控（停止时立即取消）、可选等待健康检查、下发遥测速率、
+注册 C++ 订阅回调并周期调用 `get_gps_global_origin_async()` 非阻塞刷新 NED 原点（带在途防重叠守卫，
+避免无原点响应时阻塞建连与退出；主动调用 `MavsdkThread.get_gps_global_origin()` 仍为同步阻塞查询）；连接状态由
+`system.subscribe_is_connected` 监测（注册后立即复查 `system.is_connected()` 消除瞬断竞态），
+断连后按配置自动重连。当 `forward_addresses` 非空时，主连接地址与全部转发地址均启用
+`ForwardingOption.ON`，预留与 QGC 共享底层串口或 UDP 链路的能力。
 
-任务同步器在每条连接会话启动时只读下载一次任务；收到 `mission_changed() == True` 后清空
-快照中的任务进度并合并触发后续下载。下载成功后，`mission_total` 表示回读确认的任务项数，
-`mission_current` 保持未知，直到本次回读之后建立的进度订阅先观察到非终态进度，才接受完成
-状态。任务项为空或 SDK 明确返回 `NO_MISSION_AVAILABLE` 时计数为 0；BUSY、TIMEOUT 和其它 RPC
-错误保持未知并退避重试，不会折算为空。后台下载与控制器上传及上传后回读共用连接内传输锁。
-该路径只读，不调用 `upload_mission()` 或清空飞控任务；`recon_upload="operator"` 时由操作手在
-QGC 上传的任务仍由操作手管理。
+核心遥测回调（`position`、`home`、`LOCAL_POSITION_NED` 或 `position_velocity_ned`、`attitude_euler`、
+`attitude_quaternion`）直接运行在 MAVSDK C++ 回调线程上，微秒级写入 `TelemetryBroker` 与记录器内存
+有界队列，不执行磁盘 I/O，消除排队抖动。可选流包括 `wind`、`flight_mode`（兼容 4.x
+`FlightMode(IntEnum)`，统一解析枚举名供状态机确认进入 `MISSION`）、`in_air` 与 `timesync_status`；
+可选流不可用只记日志，不中断会话（无风估计时投放判据按零风降级并记一次日志）。
+
+**`TIMESYNC` 链路诊断与 SDK 日志桥接**：当 `enable_timesync=True` 时，建连后调用
+`system.enable_timesync()` 并订阅 `timesync_status`，将 `timesync_synced`、`timesync_offset_ns`、
+`timesync_rtt_ns` 与 `timesync_received_at` 写入 `TelemetrySnapshot`（供 `telemetry.jsonl` 记录，
+不参与线性插值），并在同步状态变化或周期节流时经 `on_event("timesync", ...)` 写入 `events.jsonl`。
+会话期间通过线程安全、引用计数的 `mavsdk.log_subscribe` 桥接器（惰性加载，不影响轻量入口）将
+MAVSDK C++ 日志转发至 `logging.getLogger("airdrop.telemetry.mavsdk")` 并抑制默认 stdout 输出；
+检测到 `"callback queue overflow"` 告警时自动递增 `callback_overflow_count`、输出告警日志并限频
+经 `on_event("mavsdk_callback_overflow", ...)` 落盘。会话退出时严格按序在锁外退订全部 C++ 句柄、
+停止 `MissionSync`、等待 `OperationGate` 排空在途调用、调用 `mavsdk.destroy()` 同步释放底层连接与端口，
+随后调用 `broker.reset()` 作废旧历史（避免在途异步回调在销毁前写回旧数据），最后释放日志桥接。
+
+`mission_raw` 的任务进度和变化通知由独立同步器 `MissionSync`（后台 `mission-sync` 线程）管理：
+在每条连接会话启动时只读下载一次任务；收到 `subscribe_mission_changed` 的 `True` 通知后递增代数、
+清空快照中的任务进度并在锁外退订旧进度句柄后合并触发后续下载。下载成功后，`mission_total` 表示回读
+确认的任务项数，`mission_current` 保持未知，直到本次回读之后建立的进度订阅先观察到非终态进度，才接受
+完成状态。任务项为空或 SDK 明确返回 `NO_MISSION_AVAILABLE` 时计数为 0；BUSY、TIMEOUT 和其它传输
+错误保持未知并退避重试，不会折算为空。后台下载与控制器上传及上传后回读共用连接内 `threading.Lock`
+传输锁，超时或停止时在锁内调用 `cancel_mission_download()` 并等待下载收尾后才释放锁。该路径只读，
+不调用 `upload_mission()` 或清空飞控任务；`recon_upload="operator"` 时由操作手在 QGC 上传的任务仍由
+操作手管理。
 
 MAVSDK 提供的变化通知与进度没有任务 ID，因此程序无法证明订阅重建后收到的 SDK 缓存进度属于
 哪一条任务。新回读后的首条完成进度会保守保持未知，直到观察到非终态进度；这能挡住常见的旧
 完成状态残留，但不能识别所有同长度任务切换后的缓存序列。
 
-**验证边界**：只读任务同步需要覆盖初次下载、不同项数及同项数替换、断连重建与任务进度。历史仿真结果不代替当前版本现场通信和真实任务验收。
+**验证边界**：只读任务同步需要覆盖初次下载、不同项数及同项数替换、断连重建与任务进度。离线
+`raw://` 回归与历史仿真结果不代替当前版本现场通信和真实任务验收。
 
 #### 3.1.3 `DroneController`（任务级控制）
 
@@ -365,17 +390,19 @@ DroneController(thread, *, gripper_instance=0, gripper_enabled=True,
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
 | `upload_mission(items, /)` | `int` | 上传任务（覆盖飞控上的旧任务），返回任务项数；**走 `mission_raw`** 并**回读校验**（数量、命令、坐标系、位置、继续标志及参数逐项比对，浮点量化容差与 NaN 对等处理；位置帧仅接受同高度基准的 INT 帧等价，`NAV_LAND` 未指定 param1–3 按 PX4 存储值 0 校验；不一致抛错） |
-| `start_mission()` | None | 启动任务：**先 `set_current_mission_item(0)` 复位再启动**（否则同 CRC 的旧任务可能停在 `HOLD`） |
+| `start_mission()` | None | 启动任务：**先 `mission_raw.set_current_mission_item(0)` 复位，再调用 `mission_raw.start_mission()` 启动**（移除冗余 `Mission` 插件依赖；先复位防止同 CRC 的旧任务停在 `HOLD`） |
 | `in_mission_mode()` | `bool` | 飞控**是否真的**在任务模式（读快照 `flight_mode`）；流未就绪 → 抛 `ControllerError` |
-| `mission_finished()` | `bool` | 是否飞完（读快照 `mission_current == mission_total`）；进度流未就绪 → 抛 `ControllerError` |
+| `mission_finished()` | `bool` | 是否飞完（读 `MissionSync` 维护的快照 `mission_current >= mission_total`）；进度流未就绪 → 抛 `ControllerError` |
 | `hold()` / `rtl()` | None | 盘旋 / 返航 |
 | `gripper_release()` | `bool` | 是否**真的发出了**投放指令（`GripperConfig.enabled=False` 时返回 False） |
 | `request_origin()` | `NedOrigin \| None` | 实时查 NED 原点；未就绪返回 None |
 
 **注入点/协议**：`airdrop.telemetry.controller.MissionController` 是 `Protocol`——状态机只依赖
 它的八个方法，离线测试用假控制器（`tests/test_mission.py` 的 `FakeController`）。
-`to_raw_item(item, index)` 是纯函数（`MissionItem` → MAVSDK raw 项），可离线断言；它给第 0 项置
-`current=1`（全 0 会被 MAVSDK 判 `CURRENT_INVALID`，实测），`autocontinue` 传 **int**（传 bool 会被拒）。
+`to_raw_item(item, index)` 是纯函数（`MissionItem` → MAVSDK `mission_raw.MissionItem`），可离线断言；它给第 0 项置
+`current=1`（全 0 会被 MAVSDK 判 `CURRENT_INVALID`），`autocontinue` 传 **int**（`0`/`1`）。
+
+**任务启动切换与完成判据边界**：`MissionRaw.start_mission()` 发送的 MAVLink 模式切换指令与原 `Mission.start_mission()` 一致，控制器直接切换至 `mission_raw.start_mission()` 并移除冗余 `Mission` 插件依赖。任务完成判据则**不改用** `MissionRaw.is_mission_finished()`：该接口仅在本客户端自行上传或已下载任务时能识别末项到达；当 `recon_upload="operator"`（操作手经 QGC 上传航线）时，客户端在下载任务前恒报 `total=0` / `False`，且无法区分上一条任务的陈旧终态（`current == total`）与本条任务的真实完成。因此 `mission_finished()` 继续沿用 `MissionSync` 的代数隔离与非终态先见门控，读取快照 `mission_current >= mission_total`。
 
 **失败语义（贯穿全项目的约定）**：
 
@@ -386,20 +413,21 @@ DroneController(thread, *, gripper_instance=0, gripper_enabled=True,
 * `MissionItem` 的"没用到"参数填 `float('nan')`（`UNSET`），**0 是有意义的值**（接受半径 0 = 用飞控默认、
   盘旋 0 秒）；位置是否合法只对 `is_positional` 的命令校验（`DO_LAND_START` 这类指令项不带坐标）。
 
-**命令超时与取消**：等待超时不代表飞控未执行。程序请求取消本地协程，并保留在途操作，
-直到该协程的收尾代码真正退出；取消请求或桥接 Future 的取消状态都不作为收尾完成的证据。
-同一 MAVSDK 线程上的控制器与 `send_command` 共用执行门控，避免绕过在途操作。
-排队、启动事件循环、协程收尾及成组 RPC（上传/回读、复位/启动）共用等待预算；
-成功投放后的 `release_settle_s` 机械等待另行计算。
+**命令超时与取消**：等待超时不代表飞控未执行。程序对在途操作置位取消标记，对支持传输中止的操作
+（如 `mission_raw` 上传与下载）触发一次性 `on_cancel` 钩子（`cancel_mission_upload` /
+`cancel_mission_download`），并保留在途操作直到 `mavsdk-cmd` 线程中的底层 C++ 调用真正返回；
+取消请求或 `Future` 的状态都不作为收尾完成的证据。同一 `MavsdkThread` 上的控制器与
+`send_command` 共用 `OperationGate` 串行门控，避免绕过在途操作。排队、等待旧操作收尾及成组调用
+（上传/回读、复位/启动）共用等待预算；成功投放后的 `release_settle_s` 机械等待另行计算。
 
 - 改变状态的命令超时后锁存“结果未知”，不自动重试，也不继续普通状态修改命令。
-- `hold` / `rtl` 可作为明确的恢复动作，只读 RPC 查询也可继续；它们必须先等旧协程本地收尾，
+- `hold` / `rtl` 可作为明确的恢复动作，只读查询也可继续；它们必须先等旧操作在 `mavsdk-cmd` 线程本地收尾，
   等待收尾与执行新操作共用该操作的等待预算，超时明确失败。本地遥测快照读取不受此限制。
 - 恢复动作返回成功不会清除旧命令的未知结果，也不证明旧命令在飞控端已撤销。
-  应先核对飞控状态，再重建 MAVSDK 线程对象与控制器；仅重建同一线程上的控制器不会解除锁存。
-- 通用 `submit` 是底层协程调度接口，不承担命令门控；业务命令应经控制器或 `send_command` 调用。
+  应先核对飞控状态，再重建 `MavsdkThread` 与控制器；仅重建同一线程上的控制器不会解除锁存。
+- 通用 `submit(fn)` 是底层同步调用投递接口，不承担命令门控；业务命令应经控制器或 `send_command` 调用。
 
-离线回归见 `tests/test_command_timeouts.py`，使用真实 asyncio 循环与假插件验证取消及收尾顺序，
+离线回归见 `tests/test_command_timeouts.py`，使用纯同步 `OperationGate` 与假插件验证取消钩子及收尾顺序，
 不把这类测试当作真实飞控执行或撤销的证明。
 
 #### 3.1.4 `DryRunController`（演练包装器）
@@ -1395,7 +1423,7 @@ MissionRunner(config, controller, broker, *, target_result=None, target_busy=Non
 - `MissionMonitor` 要求"**先见到一次真实 `False` 再认 `True`**"，未知/异常不武装完成判据：任务进度是飞控侧的**状态**而不是"本次启动之后的事件"——新任务刚上传、还没启动时，它可能仍是上一条任务留下的"已飞完"（`current == total`）。
 - 状态是**在某一拍结束时**进入的：测试里"进入新状态后要发生的事"需要再调一次 `update()`。
 - 事件类型（runner 产生）：`origin`、`targeting`、`drop_plan`、`mission_confirmed`、`drop`、`drop_record`、`drop_skipped`、`abort_action`、`error`、`preflight_skipped`、`airborne`、`recon_waiting_operator`，加上状态机自己的 `state`（逐项检查的 `preflight` 事件由 `Preflight` 自己发，见 §5.2）。
-- 状态推进仍可单拍驱动；上传/回读/启动由独立任务传输器顺序执行，主循环轮询并持续监视链路。`clock`、`sleep` 与传输提交器可注入，测试控制完成时机。会话退出前通过 `close()` 等待传输、恢复动作及底层在途协程收尾。
+- 状态推进仍可单拍驱动；上传/回读/启动由独立任务传输器顺序执行，主循环轮询并持续监视链路。`clock`、`sleep` 与传输提交器可注入，测试控制完成时机。会话退出前通过 `close()` 等待传输、恢复动作及底层在途调用收尾。
 
 ```python
 """航线规划（纯函数）：侦查任务项 + 飞掠/降落合并任务。"""
@@ -1558,7 +1586,7 @@ config.validated()  # 返回校验通过的同一个对象；不合法抛 ValueE
 config.replace(**changes)  # 派生一个变体（改哪个传哪个，如 drop=DropConfig(radius_m=3.0)）
 ```
 
-`validated()` 的校验清单（`airdrop/config.py` 的 `Config.validated`）：枚举字段取值（`mode`、`target_color`、`selection_rule`、`on_timeout`、`wind_source`、`abort_action`）、`ocr_workers >= 1`、`ocr_queue_size >= 1`、`opencv_threads >= 1`、`imgsz >= 32`、`min_side_px < max_side_px`、去重参数 `>= 0`、`eps_m > 0`、`radius_m > 0`、各任务时长/频率为正、`hold_process_min_s <= hold_process_max_s`、gripper 参数 `>= 0`，最后调用 `self.video.validated()` 与 `self.qgc_video.validated()`。**校验只在调用 `validated()` 时发生**：直接构造的 `Config()` 不校验，装配入口须显式调用。
+`validated()` 的校验清单（`airdrop/config.py` 的 `Config.validated`）：枚举字段取值（`mode`、`target_color`、`selection_rule`、`on_timeout`、`wind_source`、`abort_action`）、遥测链路字段（`system_address` 与 `forward_addresses` 非空、无首尾空白、含 `"://"` 且互不重复，`enable_timesync` 为布尔值，各遥测频率非负）、`ocr_workers >= 1`、`ocr_queue_size >= 1`、`opencv_threads >= 1`、`imgsz >= 32`、`min_side_px < max_side_px`、去重参数 `>= 0`、`eps_m > 0`、`radius_m > 0`、各任务时长/频率为正、`hold_process_min_s <= hold_process_max_s`、gripper 参数 `>= 0`，最后调用 `self.video.validated()` 与 `self.qgc_video.validated()`。**校验只在调用 `validated()` 时发生**：直接构造的 `Config()` 不校验，装配入口须显式调用。
 
 顶层 `airdrop` 统一重新导出常用符号（见 `airdrop.__all__`）。分组清单如下：
 
@@ -1661,7 +1689,9 @@ checks = preflight.run()  # (PreflightCheck,)；幂等；失败抛 PreflightErro
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `system_address` | str | `'udpin://0.0.0.0:14540'` | MAVSDK 连接地址 |
+| `system_address` | str | `'udpin://0.0.0.0:14540'` | MAVSDK 主连接地址（非空、无首尾空白且含 `"://"`） |
+| `forward_addresses` | tuple[str, ...] | `()` | 可选 MAVLink 转发目标地址列表（每项非空、无首尾空白且含 `"://"`，互不重复且不与 `system_address` 重复）；非空时主连接与各转发端均启用 `ForwardingOption.ON`，预留与 QGC 共享底层串口/UDP 链路能力 |
+| `enable_timesync` | bool | `True` | 连接就绪后是否调用 `system.enable_timesync()` 并订阅 `timesync_status` 采集链路 RTT 与时钟偏移诊断 |
 | `connect_timeout` | float | `30.0` | 单次连接超时（秒） |
 | `wait_for_health` | bool | `False` | 是否等健康检查通过再继续 |
 | `health_timeout` | float | `30.0` | 健康检查超时 |
@@ -1975,7 +2005,7 @@ checks = preflight.run()  # (PreflightCheck,)；幂等；失败抛 PreflightErro
 | 文件 | 谁写 | 内容 / 关键字段 | 谁读 | 能手改吗 |
 | --- | --- | --- | --- | --- |
 | `flight.log` | root logger 上的 `FileHandler`（`start()` 挂、`stop()` 摘，期间 root level 临时降到 INFO，业务模块无感） | 所有模块的 `logging` 输出 | 人 | ✅ 纯文本 |
-| `telemetry.jsonl` | recorder 的 telemetry writer 线程；默认按 10Hz 节流，`telemetry_hz=0` 时通过有界队列记录每次已接纳更新，并在 `recorder_stopped` 写计数 | 每行一份 `TelemetrySnapshot.as_dict()`（位置/速度/欧拉角/四元数/源时标/接收时刻/原点/风/**任务进度、飞行模式与是否在空中**等） | `record.replay.load_broker_from_log`、人、标定工具 | 默认记录可删可裁；标定全量记录需保留完整行数与收尾事件，不能编辑或裁剪 |
+| `telemetry.jsonl` | recorder 的 telemetry writer 线程；默认按 10Hz 节流，`telemetry_hz=0` 时通过有界队列记录每次已接纳更新，并在 `recorder_stopped` 写计数 | 每行一份 `TelemetrySnapshot.as_dict()`（位置/速度/欧拉角/四元数/源时标/接收时刻/原点/风/TIMESYNC 诊断/**任务进度、飞行模式与是否在空中**等） | `record.replay.load_broker_from_log`、人、标定工具 | 默认记录可删可裁；标定全量记录需保留完整行数与收尾事件，不能编辑或裁剪 |
 | `detections.jsonl` | `PerceptionWorker` → `recorder.detections.append(Detection)` | `Detection.as_dict()`：`frame_index`、`capture_timestamp`、`pixel`、`box`、`confidence`、`code`、`side_px`、`raw_text`、`ocr_confidence`、`mode`、`extra`（含 `undistorted`/`ocr_stage`/`ocr_worker`）+ 精简遥测字段 | 人、脚本 | ✅ 追加字段不影响解析 |
 | `events.jsonl` | 各模块经 `recorder.events.emit(kind, **data)`（线程安全、写完即 flush） | `{timestamp, kind, ...}`，`kind` 目录见 §5.2 | 人、复盘脚本 | ⚠ 建议只读（这是任务时间线） |
 | `drops.jsonl` | `MissionRunner(on_drop=…)` → `recorder.drops.append(DropRecord)` | 投放瞬间**原始状态**：位置/速度/姿态（欧拉角+四元数）/风/离地高度/NED 原点/目标点/判据前推位置与预测落点（**数值不四舍五入**） | `tools/fit_ballistics.py`、人 | ⚠ 只读；实测落点应写入 `impacts.jsonl`，勿修改本文件 |
@@ -2009,6 +2039,8 @@ checks = preflight.run()  # (PreflightCheck,)；幂等；失败抛 PreflightErro
 | `drop_dry_run` | `DryRunController` | `count`：演练模式下第几次"投放只记日志" |
 | `side_check` | `TargetTracker` | 边长法交叉验证超门限的诊断（**默认不剔点**） |
 | `image_size_mismatch` | `TargetTracker` | 检测尺寸缺失、格式错误或与标定不符时跳过定位。事件含帧号、拍摄时刻、实际及预期尺寸。 |
+| `timesync` | `MavsdkThread` | 链路时间同步状态变迁或周期上报：`synced`、`offset_ns`、`rtt_ns`（启用 `enable_timesync` 且接入 `on_event` 时落盘） |
+| `mavsdk_callback_overflow` | `MavsdkThread` | 经 `mavsdk.log_subscribe` 捕获到 C++ 回调队列溢出时限频上报：`count`、`message` |
 | `recorder_started` / `recorder_stopped` | `FlightRecorder` | 目录、频率、缓冲容量 / 各类计数 |
 
 ### 5.3 `camera_calib.json`（`vendor/airdrop-calibration/airdrop_calibration/calibrate.py` 产出）
@@ -2071,9 +2103,7 @@ checks = preflight.run()  # (PreflightCheck,)；幂等；失败抛 PreflightErro
 
 测试临时文件统一通过 pytest `tmp_path` 创建，测试结束后由 pytest 清理，不在仓库根目录创建固定工作目录。
 
-⚠ **同一时刻只能有一个 `mavsdk_server`**（它固定占用 gRPC 50051）：一边跑示例/演练，一边想再起一个
-`System()` 去查状态会争抢端口。调试时用
-`System(mavsdk_server_address="localhost", port=50051)` **接已有的 server**（不再拉起第二个进程）。
+MAVSDK 4.x 采用进程内原生 C 绑定，不拉起外部服务进程，也不占用固定本地控制端口；离线 `raw://` 协议测试可零端口运行且互不争抢端口。需要多个客户端共享同一物理串口或 UDP 链路时，应通过 `TelemetryConfig.forward_addresses` 启用 `ForwardingOption.ON` 转发，避免两个进程直接绑定同一本地 UDP 监听端口（如 14540）。
 
 ---
 
@@ -2174,8 +2204,9 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 
 | 测试文件 | 覆盖什么 | 需要硬件/GPU |
 | --- | --- | --- |
-| `tests/test_config.py` | `Config` 默认值与 `validated()` 取值域（非法值必须在启动前抛错） | 否 |
-| `tests/test_telemetry.py` | broker 订阅推送、内插/外推、历史节流、遥测速率下发 | 否 |
+| `tests/test_config.py` | `Config` 默认值与 `validated()` 取值域（含 `TelemetryConfig` 链路/转发/时间同步字段，非法值必须在启动前抛错） | 否 |
+| `tests/test_telemetry.py` | broker 订阅推送、内插/外推、历史节流、`FlightMode(IntEnum)` 与 `TIMESYNC` 诊断不插值、遥测速率下发、`forward_addresses` 转发装配、`log_subscribe` 溢出计数与原生会话释放 | 否 |
+| `tests/test_mavsdk_raw_protocol.py` | 基于真实进程内 MAVSDK 原生库与 `raw://` 内存通道的协议集成测试（标 `integration`，在 `offline` 层运行，零端口）：建连/断连重连/快速释放、`MissionRaw` 上传回读与 `start_mission()`、`is_mission_finished()` 边界对照、`MavlinkDirect` 源时标、`ForwardingOption.ON` 三方转发与 `log_subscribe` 溢出计数 | 否 |
 | `tests/test_alignment.py` | 对齐器 lag 语义、等待上限、外推标记、超时策略 | 否 |
 | `tests/test_buffer.py` | 环形缓冲容量/驱逐、复用缓冲区必须拷贝、`AlignmentWriter` 逐帧入库 | 否 |
 | `tests/test_runtime_factory.py` | 真实组件装配阶段开关与任务视频 writer 起飞门控 | 否 |
@@ -2238,7 +2269,7 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 
 | # | 规则 | 代码位置 | 违反的后果 |
 | --- | --- | --- | --- |
-| 1 | `mavsdk` 没有公开 `close()`，会话结束必须显式释放，**且释放要有超时兜底**（守护线程 + `RELEASE_TIMEOUT_S`） | `telemetry/mavsdk_thread.py` 的 `stop()` / `_release_drone()` | mavsdk_server 子进程（固定 gRPC 端口 50051）变僵尸，新会话连上它并级联断连；⚠ 无飞控时这条释放路径实测会**永久阻塞**（gRPC poller 报 `Event loop is closed`），没有兜底就会把 `stop()` 的调用方一起拖死 |
+| 1 | 会话结束必须按序确定性清理：清就绪标记 → **锁外**退订全部 C++ 订阅句柄 → 停止 `MissionSync` → 等待 `OperationGate` 排空在途调用 → `mavsdk.destroy()` → `broker.reset()`，最后释放日志桥接 | `telemetry/mavsdk_thread.py` 的 `stop()` / `_run_session()` | 锁内调用 C++ `unsubscribe_*` 会与正在执行的回调互锁；未排空或未 `destroy()` 会残留原生会话并占住底层 UDP/串口连接；先 reset 后 destroy 可能被在途异步回调写回旧会话数据，污染重连窗口内的对齐结果 |
 | 2 | 历史按时间查询用 `bisect(key=attrgetter("timestamp"))` 直接探 deque | `telemetry/broker.py` | 避免每次查询重建整张时间戳列表（保持 `O(log n)` 查找） |
 | 3 | 留存（`add_sink` 逐帧）与实时（`read()`/`latest()`）是两条路 | `video/source.py`、`video/buffer.py` | 用 `read()` 送入推理＝把丢帧引回来 |
 | 4 | 跨帧持有画面必须 copy | `video/source.py` 的 `VideoFrame.copy()`、`video/buffer.py` | 跨帧持有图像时要按接口约定复制，避免复用缓存导致图像变化 |
@@ -2268,14 +2299,14 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 | 28 | 检测权重须匹配所选模式（单类权重仅用于 `ocr` 模式，`cls12` 须配备 12 类权重） | `config.py`、`docs/perception_ocr.md` | 权重与模式不匹配导致零检出或编号恒为 1 |
 | 29 | 转正形态门限采用等边三角形顶角 `60°±15°` | `perception/cropproc.py` 的 `HOUSE_APEX_ANGLE_DEG/TOL` | 随意放宽或修改门限会导致编号底板误判为五边形并错转正 |
 | 30 | 方向判别器仅作诊断提示，不作为正式识别裁判 | `perception/cropproc.py`、`docs/perception_ocr.md` | 小目标或低清文本行可能触发误判，不能直接替代几何转正 |
-| 31 | 任务项一律走 **`mission_raw`**，不用 MAVSDK 的 `vehicle_action` 翻译 | `mission/items.py`、`telemetry/controller.py` 的 `to_raw_item`/`_upload` | `vehicle_action=LAND` 被拆成"同坐标航点 + `NAV_LAND`"⇒ PX4 固定翼拒**整条任务**，而 `start_mission()` 仍回成功 |
+| 31 | 任务项上传与启动一律走 **`mission_raw`**（不再实例化 `Mission` 插件），不用 `vehicle_action` 翻译 | `mission/items.py`、`telemetry/controller.py` 的 `to_raw_item`/`_upload`/`_start` | `vehicle_action=LAND` 被拆成"同坐标航点 + `NAV_LAND`"⇒ PX4 固定翼拒**整条任务**，而 `start_mission()` 仍回成功 |
 | 32 | 降落段必须过 `check_fixed_wing_landing`：紧前一项**严格高于**落点，且下滑角 ≤ `tan(FW_LND_ANG+0.1°)` | `mission/plan_file.py`、`mission/planner.py` | 上传后被飞控整条拒掉（`No valid mission available, loitering`），飞机原地盘旋 |
 | 33 | 上传启动后**必须确认**飞控真进了 `MISSION`（`mission_start_timeout_s`） | `mission/runner.py` 的 `_confirm_started`、`telemetry/controller.py` 的 `in_mission_mode` | 仅凭命令返回成功误判为已启动，导致持续空等至状态超时 |
-| 34 | 完成判定读快照 `mission_current == mission_total`（`mission_raw` 进度流） | `telemetry/controller.py` 的 `mission_finished`、`telemetry/_mission_sync.py` 的 `MissionSync` | 用 MAVSDK `mission.is_mission_finished()`：raw 上传下**永远回 False**，状态机卡在 RECON |
-| 35 | 上传前**先 `set_current_mission_item(0)`** 再启动 | `telemetry/controller.py` 的 `start_mission` | 同 CRC 的任务再启动时飞控不清"已飞完"锁存 ⇒ 停在 `HOLD` |
+| 34 | 完成判定沿用 `MissionSync` 的代数隔离与非终态先见门控，读快照 `mission_current >= mission_total` | `telemetry/controller.py` 的 `mission_finished`、`telemetry/_mission_sync.py` 的 `MissionSync` | 改用 `MissionRaw.is_mission_finished()` 在操作手经 QGC 上传航线（未下载前）恒报 `total=0`/`False`，且无法隔离上一条任务的陈旧终态 |
+| 35 | 启动前**先 `mission_raw.set_current_mission_item(0)`** 再调用 `mission_raw.start_mission()` | `telemetry/controller.py` 的 `start_mission` | 同 CRC 的任务再启动时飞控不清"已飞完"锁存 ⇒ 停在 `HOLD` |
 | 36 | 每条腿的航线来源**二选一**（waypoint 配置 / QGC `.plan`），同时给两个直接报错 | `config.py` 的 `validated`、`mission/planner.py` | 飞的可能不是你以为的那条航线 |
 | 37 | `.plan` 复杂项按 QGC 的展开逻辑在本地展开；不支持的复杂项**显式报错** | `mission/plan_file.py` | 猜着展开 ⇒ 上传一条 QGC 里根本没画过的航线 |
-| 38 | 同一时刻只允许一个 `mavsdk_server`；调试要接**已有** server | mavsdk 库（固定 gRPC 50051） | 第二个 `System()` 争抢端口，两个客户端互相冲突 |
+| 38 | 遥测回调直接运行在 MAVSDK C++ 回调线程上，只允许执行微秒级内存更新（`TelemetryBroker` / 有界内存队列），严禁磁盘 I/O 或阻塞操作，且须接入 `mavsdk.log_subscribe` 监测回调溢出 | `telemetry/mavsdk_thread.py`、`telemetry/_sdk_logging.py` | 阻塞回调会填满 C++ 回调队列触发 `User callback queue overflown`，静默丢弃高频姿态或位置更新 |
 | 39 | 正式流程 `INIT → PREFLIGHT → WAIT_AIRBORNE → RECON`：先自检（载入模型 + 视频自检），再等"在空中"，最后才进侦查；等待起飞的检查有**临时放行开关** `MissionConfig.require_airborne`（默认 `True`），置 `False`（**只给地面演练/离线测试**）时该检查立即放行，且**必须留痕**——记 `airborne_skipped` 事件（带 `reason`）+ WARNING 日志，绝不静默通过 | `mission/runner.py` 的 `_tick_preflight`/`_tick_airborne`、`config.py` 的 `MissionConfig.require_airborne`、`airdrop/preflight.py` | 在停机坪上就进侦查：PX4 会在地面"追"第一个航点，或因任务不可行直接盘旋；演练则相反——飞不飞都空等到 `airborne_timeout_s`（1800s）才失败 |
 | 40 | 侦查航线**默认由操作手在 QGC 上传并启动**（`MissionConfig.recon_upload='operator'`）；`'auto'` 只用于自动测试 | `config.py` 的 `RECON_UPLOAD_MODES`、`runner._begin_recon` | 自动上传会覆盖操作手刚画好的航线 |
 | 41 | 自检**关掉 ≠ 通过**：关掉的项记 `preflight` 事件（`ok=null`）；**开着却没注入回调 = 装配错误**，直接判失败 | `airdrop/preflight.py` 的 `PreflightCheck.skipped` / `PreflightError` | 把"漏了装配"当成"检查通过"，正式任务带着没自检的系统起飞 |
@@ -2299,7 +2330,7 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 | `targeting.analyze()` | `TargetingResult`（`ok=False` 表示没选出唯一结果） | 不抛异常（空输入 → 空结果） |
 | `pixel_to_ned()` | `GroundIntersection(ok=True)` | `ok=False` + `reason`（视线朝上/与地面夹角过小），`ned=None` |
 | `FrameTelemetryAligner.align()` | `AlignedSample`（带 `extrapolated`/`offset` 标记） | `None` = 该帧丢弃（超 `max_wait` / 超 `max_extrapolation`），计入 `AlignStats` |
-| `MavsdkThread.connect()` | `System` | 抛异常（超时/连不上）；`connected` 属性可用于轮询 |
+| `MavsdkThread.connect()` | `DroneSession`（已连接会话） | 抛异常（超时/连不上）；`connected` 属性可用于轮询 |
 | `load_camera_model()` | `CameraModel`（`is_calibrated()` 区分来源） | **不抛**：退回默认模型 + warning |
 | `Hm30VideoSource.start()` / `read()` | `self` / `VideoFrame` | 地址错 → `stats.last_error` + error 级日志；`read()` 超时返回 `None` |
 
@@ -2350,7 +2381,7 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 | pytest 报 `PermissionError` | 可能受临时目录、进程或 socket 权限影响 | 按现场错误逐项确认权限原因，使用可写临时目录或正常权限环境复验；未复验的失败不能忽略 |
 | 图传一帧都没有，`stats.last_error` 有采集错误 | 地址、网络或输入参数不对（HM30 网段 `192.168.144.0/24`） | 检查地址与错误，确认流有可解码关键帧；程序不探测地址 |
 | 断了流仍在读旧画面 / `read()` 阻塞不返回 | 链路超时或消费者没有等待新帧 | 检查 `read_timeout`、进程状态及重连；详见 `docs/video_hm30_ffmpeg.md` |
-| 新会话连不上飞控 / 端口 50051 被占 | 旧 mavsdk_server 僵尸进程 | 必须走 `MavsdkThread.stop()`（内部 `_release_drone()`）；必要时手动结束残留进程 |
+| 新会话连不上飞控或本地 UDP 监听端口绑定失败 | 上一次会话未调用 `stop()` 释放连接，或另一程序（如 QGC）已占住同一本地 UDP 端口（如 14540） | 确保退出路径调用 `MavsdkThread.stop()`（内部调用 `mavsdk.destroy()` 同步释放端口）；需要与 QGC 共享链路时配置 `TelemetryConfig.forward_addresses`（启用 `ForwardingOption.ON`）而非重复绑定同一端口 |
 | TORCH OCR 报 CUDA 不可用，退回 CPU | CUDA 驱动或 PyTorch CUDA 运行库未就绪 | 核对 `torch.cuda.is_available()` 与 `OcrEngine._report_cls_device()` 日志 |
 | OCR 读出倒置编号（如 `56` 读成 `95`） | 几何转正差 180°（形态门限被绕过） | 保持 `60°±15°` 顶角形态判据与 `house_ok` 优先策略；调整门限前须基于目标样本重新验证（见 `docs/perception_ocr.md`） |
 | 单帧编号错（如 `01`） | OCR 单帧误读 | 由 `targeting` 的**类内众数**兜底；多帧观测足够时自动纠正 |
@@ -2361,11 +2392,11 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 | 任务进 `ABORT` 后飞机没有动作 | `abort_action="none"`，或链路断了指令发不出去 | 看 `events.jsonl` 的 `abort_action`；链路断时交给飞控 failsafe |
 | 刚起飞就以为任务飞完 | 任务进度是飞控侧状态，新任务刚上传时仍可能是上一条的"已飞完" | 已由 `MissionMonitor`（先见 False 再认 True）挡住；若自写循环要照做 |
 | 任务"上传成功"飞机却原地盘旋 | 降落剖面被 PX4 可行性检查拒了整条任务（`mission_result.valid=0` ⇒ `No valid mission available, loitering`），而 `start_mission()` 仍回成功 | 看 ulog 的 `mission_feasibility_checker` 消息；本地先跑 `check_fixed_wing_landing`；降落段优先用 QGC `.plan`（§7 第 31/32 条） |
-| 状态机停在 `RECON`，进度显示已到末项 | 完成判定用了 MAVSDK `mission.is_mission_finished()`——**raw 上传下它永远回 False** | 用快照的 `mission_current`/`mission_total`（`current == total` 即飞完，§7 第 34 条） |
-| 启动后飞机停在 `HOLD` 不进任务 | 新任务与上一条**内容相同**（同一 CRC）时，飞控不清"已飞完"锁存 | `start_mission()` 已先 `set_current_mission_item(0)`；用 `in_mission_mode()` 确认（§7 第 33/35 条） |
+| 状态机停在 `RECON`，进度显示已到末项 | 绕过 `MissionSync` 直接读取 `MissionRaw.is_mission_finished()`（操作手上传且未下载前恒为 `False`），或未观察到非终态进度被门控拦截 | 保持经 `DroneController.mission_finished()` 读取 `MissionSync` 维护的快照 `mission_current`/`mission_total`，并核对 `flight.log` 中的任务回读与进度日志（§7 第 34 条） |
+| 启动后飞机停在 `HOLD` 不进任务 | 新任务与上一条**内容相同**（同一 CRC）时，飞控不清"已飞完"锁存 | `start_mission()` 已先调用 `mission_raw.set_current_mission_item(0)` 再调用 `mission_raw.start_mission()`；用 `in_mission_mode()` 确认（§7 第 33/35 条） |
 | QGC 里"任务没在进行" | QGC 的活动任务视图按**它自己上传/下载**的任务同步，raw 上传的它不认 | 以 `events.jsonl` 的 `state`/`mission_confirmed` 与遥测 `mission_current` 为准；需要 QGC 显示就先在 QGC 里 download 一次 |
-| 第二个脚本连不上飞控 / 争抢 50051 | 同一时刻只允许一个 `mavsdk_server` | 调试脚本用 `System(mavsdk_server_address="localhost", port=50051)` 接已有 server（§5.6） |
-| `mavsdk_server --version` 长时间不返回 | 那个二进制没有 `--version`，它会去起服务并阻塞 | 版本看日志首行 `mavsdk_server: MAVSDK version: vX.Y.Z`（与 Python 包版本一致） |
+| `events.jsonl` 出现 `mavsdk_callback_overflow` 或 `callback_overflow_count > 0` | 订阅回调阻塞或高频流叠加填满 MAVSDK C++ 回调队列，可能丢弃遥测样本 | 检查订阅回调是否存在阻塞/I/O 操作，核对遥测速率配置与系统负载；标定采集出现溢出时须降载重采（§7 第 38 条） |
+| `timesync_synced` 持续为 `false`/`null`，或 `timesync_rtt_ns` 异常偏高/抖动剧烈 | 未启用 `TelemetryConfig.enable_timesync`、飞控未响应 `TIMESYNC`，或数传链路丢包/拥塞 | 核对 `enable_timesync=True` 与底层链路吞吐；排查是否与外部地面站并发引发拥塞；RTT 异常片段不得用于时间延迟标定 |
 | 目标坐标整体偏一段距离 | 没标定（默认外参）、或 `telemetry_lag` 是旧值 | 跑标定并把 `telemetry_lag` 回填；核对 `camera_calib.json` 的 `R_bc`/`t_bc` |
 | `models/trt/*.engine` 或 `.engine.manifest.json` 缺失 / 摘要或运行环境不匹配 | 未在本机离线构建引擎，或切换了 GPU/TensorRT 版本 | 运行 `./.venv/Scripts/python.exe -m airdrop.run build-trt --target all` 构建本机引擎，或显式传 `--backend pytorch` 使用 PyTorch 备用后端（系统不做静默回退） |
 | `models/best2.pt` 找不到 | 没取权重 | `python -m airdrop.run fetch-models`（`--source-dir` 可覆盖文件内常量） |

@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
 import math
 import threading
@@ -2687,7 +2686,7 @@ def test_abort_is_idempotent_and_ignored_after_done() -> None:
 # DroneController：MAVSDK 插件调用（用假线程 + 假 drone 离线测）
 # ----------------------------------------------------------------------
 class FakeThread:
-    """假 MavsdkThread：``submit`` 直接把协程跑完，``get_snapshot`` 提供任务进度。
+    """假 MavsdkThread：``submit`` 直接同步执行可调用对象，``get_snapshot`` 提供任务进度。
 
     ``mission_progress`` 就是快照里的 ``(mission_current, mission_total)``——
     ``None`` 表示进度流还没数据（真机上这时 ``mission_finished()`` 会显式失败）。
@@ -2714,20 +2713,20 @@ class FakeThread:
         snapshot.flight_mode = self.flight_mode
         return snapshot
 
-    def submit(self, coro: Any) -> concurrent.futures.Future:
-        future: concurrent.futures.Future = concurrent.futures.Future()
+    def submit(self, fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
+        future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         try:
-            future.set_result(asyncio.run(coro))
-        except BaseException as exc:  # noqa: BLE001 - 与 run_coroutine_threadsafe 一致：BaseException 一起转交
+            future.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - 与工作线程 submit 一致：BaseException 一起转交
             future.set_exception(exc)
         return future
 
 
 class FakeDrone:
-    """只包含 DroneController 会用到的插件（mission_raw / mission / action / gripper / telemetry）。
+    """只包含 DroneController 会用到的插件（mission_raw / action / gripper / telemetry）。
 
-    上传走 ``mission_raw``（原样项），``download_mission`` 用来复现"上传后回读校验"：
-    默认回读到的就是刚存下的那份；要模拟"飞控存的不一样"，改 ``drone.stored``。
+    上传与启动均走 ``mission_raw``，``download_mission`` 用来复现上传后回读校验：
+    默认回读到的就是刚存下的那份；要模拟飞控存储差异，直接修改 ``drone.stored``。
     """
 
     def __init__(self) -> None:
@@ -2744,36 +2743,41 @@ class FakeDrone:
         drone = self
 
         class _MissionRaw:
-            async def upload_mission(self, items: Any) -> None:
+            def upload_mission(self, items: Any) -> None:
                 if drone.fail_upload is not None:
                     raise drone.fail_upload
                 drone.uploaded.append(list(items))
                 drone.stored = list(items)
 
-            async def download_mission(self) -> Any:
+            def download_mission(self) -> Any:
                 return list(drone.stored)
 
-            async def set_current_mission_item(self, index: int) -> None:
+            def set_current_mission_item(self, index: int) -> None:
                 drone.calls.append("set_current_mission_item:%d" % index)
 
-        class _Mission:
-            async def start_mission(self) -> None:
+            def start_mission(self) -> None:
                 drone.calls.append("start_mission")
                 drone.started += 1
 
+            def cancel_mission_upload(self) -> None:
+                drone.calls.append("cancel_mission_upload")
+
+            def cancel_mission_download(self) -> None:
+                drone.calls.append("cancel_mission_download")
+
         class _Action:
-            async def hold(self) -> None:
+            def hold(self) -> None:
                 drone.holds += 1
 
-            async def return_to_launch(self) -> None:
+            def return_to_launch(self) -> None:
                 drone.rtls += 1
 
         class _Gripper:
-            async def release(self, instance: int) -> None:
+            def release(self, instance: int) -> None:
                 drone.releases.append(instance)
 
         class _Telemetry:
-            async def get_gps_global_origin(self) -> Any:
+            def get_gps_global_origin(self) -> Any:
                 drone.origin_calls += 1
                 if drone.fail_origin:
                     raise RuntimeError("原点还没就绪")
@@ -2784,7 +2788,6 @@ class FakeDrone:
                 )
 
         self.mission_raw = _MissionRaw()
-        self.mission = _Mission()
         self.action = _Action()
         self.gripper = _Gripper()
         self.telemetry = _Telemetry()
@@ -2813,6 +2816,7 @@ def test_drone_controller_uploads_the_planned_mission() -> None:
     count = controller.upload_mission(items)
     controller.start_mission()
 
+    assert not hasattr(drone, "mission"), "启动任务应直接使用 mission_raw，不再依赖 mission 插件"
     assert count == 2 and drone.started == 1
     sent = drone.uploaded[0]
     assert [item.command for item in sent] == [MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT]
@@ -2844,8 +2848,8 @@ def test_drone_controller_rejects_mutated_raw_fields(
     controller, drone = _controller()
     original_download = controller._download
 
-    async def changed_download() -> list[Any]:
-        items = await original_download()
+    def changed_download() -> list[Any]:
+        items = original_download()
         first = items[0]
         fields = {
             name: getattr(first, name)
@@ -2882,8 +2886,8 @@ def test_drone_controller_ignores_runtime_current_flag_on_readback(
     controller, _ = _controller()
     original_download = controller._download
 
-    async def changed_download() -> list[Any]:
-        items = await original_download()
+    def changed_download() -> list[Any]:
+        items = original_download()
         first = items[0]
         fields = {
             name: getattr(first, name)
@@ -2918,8 +2922,8 @@ def test_drone_controller_accepts_float32_rounding_and_nan_readback(
     controller, _ = _controller()
     original_download = controller._download
 
-    async def rounded_download() -> list[Any]:
-        items = await original_download()
+    def rounded_download() -> list[Any]:
+        items = original_download()
         first = items[0]
         first.param1 += 1e-6
         items[0] = first
@@ -2949,8 +2953,7 @@ def test_drone_controller_times_out_waiting_for_the_future() -> None:
         def require_drone(self) -> Any:  # pragma: no cover - 不该被调到
             raise AssertionError
 
-        def submit(self, coro: Any) -> concurrent.futures.Future:
-            coro.close()
+        def submit(self, _fn: Callable[[], Any]) -> concurrent.futures.Future[Any]:
             return concurrent.futures.Future()  # 永远不会有结果
 
     controller = DroneController(DeadThread(), timeout=0.01)

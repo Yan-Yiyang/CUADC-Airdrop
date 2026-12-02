@@ -93,6 +93,13 @@ def load_config_snapshot(flight_dir: str | Path) -> Config:
                 values["backup_point"] = restore_waypoint(
                     values["backup_point"], "routes.backup_point"
                 )
+        if name == "telemetry":
+            values = dict(values)
+            if not isinstance(values["forward_addresses"], list) or not all(
+                isinstance(item, str) for item in values["forward_addresses"]
+            ):
+                raise ValueError("配置快照 telemetry.forward_addresses 必须是字符串数组")
+            values["forward_addresses"] = tuple(values["forward_addresses"])
         if name == "video":
             values = dict(values)
             for key in ("extra_input_args", "extra_output_args"):
