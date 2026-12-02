@@ -132,7 +132,6 @@ class Detection:
                 "quaternion_x": tlm.quaternion_x,
                 "quaternion_y": tlm.quaternion_y,
                 "quaternion_z": tlm.quaternion_z,
-                "attitude_timestamp_us": tlm.attitude_timestamp_us,
                 "quaternion_timestamp_us": tlm.quaternion_timestamp_us,
                 "quaternion_received_at": tlm.quaternion_received_at,
                 "position_timestamp_us": tlm.position_timestamp_us,

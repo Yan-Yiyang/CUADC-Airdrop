@@ -162,11 +162,12 @@ def test_invalid_video_config_rejected() -> None:
 
 
 def test_telemetry_config_defaults_match_requirement() -> None:
-    """速率下限是内插精度的前提（见 plan 4.x）：位置 ≥10Hz、姿态 ≥30Hz。"""
+    """速率下限是内插精度的前提（见 plan 4.x）：位置 ≥10Hz、姿态四元数 ≥30Hz。"""
     tel = TelemetryConfig()
     assert tel.position_velocity_ned_rate_hz >= 10.0
-    assert tel.attitude_rate_hz >= 30.0
     assert tel.quaternion_rate_hz >= 30.0
+    assert not hasattr(tel, "attitude_rate_hz")
+    assert "attitude_rate_hz" not in TelemetryConfig.__dataclass_fields__
     assert tel.history_interval > 0.0
     assert tel.forward_addresses == ()
     assert tel.enable_timesync is True

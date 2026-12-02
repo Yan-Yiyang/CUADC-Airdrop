@@ -150,9 +150,6 @@ class FakeNoopTelemetry:
     def set_rate_position_velocity_ned(self, _rate: float) -> None:
         return None
 
-    def set_rate_attitude_euler(self, _rate: float) -> None:
-        return None
-
     def set_rate_attitude_quaternion(self, _rate: float) -> None:
         return None
 
@@ -168,12 +165,6 @@ class FakeNoopTelemetry:
         return "home"
 
     def unsubscribe_home(self, handle: str) -> None:
-        self.unsubscribed.append(handle)
-
-    def subscribe_attitude_euler(self, _cb: Any) -> str:
-        return "euler"
-
-    def unsubscribe_attitude_euler(self, handle: str) -> None:
         self.unsubscribed.append(handle)
 
     def subscribe_attitude_quaternion(self, _cb: Any) -> str:

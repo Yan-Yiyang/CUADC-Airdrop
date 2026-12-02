@@ -278,12 +278,12 @@ TelemetryBroker(history_maxlen: int = 1200, history_interval: float = 0.1)
 | 方法 | 说明 |
 | --- | --- |
 | `get_snapshot` | 最新快照的**副本**（可安全修改） |
-| `get_snapshot_at(timestamp, mode='interpolate')` | 按时间查历史：`interpolate` 范围内线性内插 / 范围外外推，`nearest` 取最近；`mode` 只接受 `SUPPORTED_QUERY_MODES` 里的值（`timesync_*` 等离散/诊断字段不参与线性插值） |
+| `get_snapshot_at(timestamp, mode='interpolate')` | 按时间查历史：`interpolate` 范围内线性内插 / 范围外外推（四元数 SLERP 后经 `quaternion_to_euler_deg` 同步派生欧拉角），`nearest` 取最近；`mode` 只接受 `SUPPORTED_QUERY_MODES` 里的值（`timesync_*` 等离散/诊断字段不参与线性插值） |
 | `history_span` | 历史覆盖的 `(最早, 最新)`；空历史返回 None |
 | `wait_history_until(timestamp, timeout=None)` | 阻塞直到历史覆盖到该时刻（对齐器用它等遥测追上） |
 | `wait_next_snapshot(timeout=None, predicate=None)` | 阻塞等到满足 `predicate` 的下一条快照 |
 | `subscribe(callback)` / `unsubscribe(callback)` | 新快照推送（回调在**发布线程**里调用，必须快） |
-| `update_local_position_velocity(position_ned, velocity_ned)`、`update_timesync_status(status)` 等 `update_*` | 送入一条 MAVSDK 风格的更新，返回合并后的快照 |
+| `update_local_position_velocity(position_ned, velocity_ned)`、`update_attitude_quaternion(quaternion)`、`update_timesync_status(status)` 等 `update_*` | 送入一条 MAVSDK 风格的更新，返回合并后的快照（`update_attitude_quaternion` 校验并归一化四元数后同步派生 `roll_deg`/`pitch_deg`/`yaw_deg`，无效四元数记限频告警并丢弃，不污染历史） |
 | `publish(snapshot)` | 直接发布一条**完整快照**（保留它自己的 `timestamp`、不节流）——回放用它 |
 | `reset` | 清空快照与历史（重连前调用） |
 
@@ -320,7 +320,7 @@ MavsdkThread(broker=None, system_address="udpin://0.0.0.0:14540", *,
              require_health_for_actions=False, origin_refresh_interval=5.0,
              reconnect=True, reconnect_delay=5.0,
              position_rate_hz=None, position_velocity_ned_rate_hz=None,
-             attitude_rate_hz=None, quaternion_rate_hz=None,
+             quaternion_rate_hz=None,
              source_time_alignment=None, on_event=None,
              thread_name="mavsdk-thread")
 ```
@@ -338,16 +338,19 @@ MavsdkThread(broker=None, system_address="udpin://0.0.0.0:14540", *,
 
 **原生同步/回调架构与核心流**：基于 MAVSDK 4.3.0+ 进程内原生 C 绑定运行（不拉起外部服务进程，
 不占用固定本地控制端口）。`mavsdk-supervisor` 线程负责创建 `Mavsdk` 实例、
-调用 `first_autopilot_async` 等待发现飞控（停止时立即取消）、可选等待健康检查、下发遥测速率、
+调用 `first_autopilot_async` 等待发现飞控（停止时立即取消）、可选等待健康检查、下发 3 条遥测速率
+（`position`、`position_velocity_ned`、`attitude_quaternion`）、
 注册 C++ 订阅回调并周期调用 `get_gps_global_origin_async()` 非阻塞刷新 NED 原点（带在途防重叠守卫，
 避免无原点响应时阻塞建连与退出；主动调用 `MavsdkThread.get_gps_global_origin()` 仍为同步阻塞查询）；连接状态由
 `system.subscribe_is_connected` 监测（注册后立即复查 `system.is_connected()` 消除瞬断竞态），
 断连后按配置自动重连。当 `forward_addresses` 非空时，主连接地址与全部转发地址均启用
 `ForwardingOption.ON`，预留与 QGC 共享底层串口或 UDP 链路的能力。
 
-核心遥测回调（`position`、`home`、`LOCAL_POSITION_NED` 或 `position_velocity_ned`、`attitude_euler`、
+核心遥测回调（`position`、`home`、`LOCAL_POSITION_NED` 或 `position_velocity_ned`、
 `attitude_quaternion`）直接运行在 MAVSDK C++ 回调线程上，微秒级写入 `TelemetryBroker` 与记录器内存
-有界队列，不执行磁盘 I/O，消除排队抖动。可选流包括 `wind`、`flight_mode`（兼容 4.x
+有界队列，不执行磁盘 I/O，消除排队抖动。姿态流已收敛为单四元数订阅，以 `quaternion_timestamp_us`
+作为唯一姿态源时标；实时快照、历史 SLERP 插值与源时标对齐三处统一经 `quaternion_to_euler_deg`
+从归一化四元数派生 `roll_deg`/`pitch_deg`/`yaw_deg`。可选流包括 `wind`、`flight_mode`（兼容 4.x
 `FlightMode(IntEnum)`，统一解析枚举名供状态机确认进入 `MISSION`）、`in_air` 与 `timesync_status`；
 可选流不可用只记日志，不中断会话（无风估计时投放判据按零风降级并记一次日志）。
 
@@ -1701,8 +1704,7 @@ checks = preflight.run()  # (PreflightCheck,)；幂等；失败抛 PreflightErro
 | `reconnect_delay` | float | `5.0` | 重连间隔基数 |
 | `position_rate_hz` | float | `10.0` | 位置流请求频率 |
 | `position_velocity_ned_rate_hz` | float | `10.0` | 位置+速度流请求频率 |
-| `attitude_rate_hz` | float | `30.0` | 姿态流请求频率 |
-| `quaternion_rate_hz` | float | `30.0` | 四元数流独立请求频率；欧拉角仍使用 `attitude_rate_hz` |
+| `quaternion_rate_hz` | float | `30.0` | 四元数统一姿态流请求频率（实时与插值欧拉角均由归一化四元数派生，统一使用 `quaternion_timestamp_us`） |
 | `source_time_alignment` | bool | `True` | 按位置与四元数各自的飞控源时标内插；用四元数接收时轴建立局部钟域映射。需 MAVSDK MavlinkDirect，不依赖相机曝光时间；改变此项后重新标定 `telemetry_lag` |
 | `history_interval` | float | `0.1` | 历史入库节流（10 Hz；最新快照不节流） |
 | `history_maxlen` | int | `1200` | 历史容量（≈2 分钟） |
@@ -2155,7 +2157,7 @@ uv sync --extra trt                                              # 依赖与 Ten
 | `--mission-control` / `--no-mission-control` | 是否控制任务；关闭后只运行所选采集/识别/记录组件，不上传、不解锁、不下发 hold/RTL/投弹 |
 | `--capture` / `--no-capture` | 是否接收视频；识别开启时必须接收 |
 | `--record` / `--no-record` | 是否保存标准飞行目录，与视频采集和识别独立 |
-| `--calibration-capture` | 标定采集 profile；要求 real、被动采集、关闭识别并启用记录，四元数至少 100Hz、欧拉角 30Hz，位置请求沿用配置值，telemetry JSONL 记录每次已接纳更新；建议地面手持飞机绕多轴拍固定标靶 |
+| `--calibration-capture` | 标定采集 profile；要求 real、被动采集、关闭识别并启用记录，四元数姿态流至少 100Hz（不再请求独立欧拉角流），位置请求沿用配置值，telemetry JSONL 记录每次已接纳更新；建议地面手持飞机绕多轴拍固定标靶 |
 | `--recognize` / `--no-recognize` | 是否运行检测、OCR 与坐标/目标统计；关闭时不加载对应模型或相机标定 |
 | `--drop-stage` / `--no-drop-stage` | 是否在侦查后规划飞掠投放；关闭时处理结束后盘旋完成，不走备用点飞掠 |
 | `--real-release` / `--no-real-release` | 是否执行真实挂架动作；默认关闭，仍可执行模拟投放判据与记录，SITL 拒绝实投 |
@@ -2205,8 +2207,8 @@ SITL 精度用例可通过 `AIRDROP_SITL_MANIFEST` 选择本次仿真生成并�
 | 测试文件 | 覆盖什么 | 需要硬件/GPU |
 | --- | --- | --- |
 | `tests/test_config.py` | `Config` 默认值与 `validated()` 取值域（含 `TelemetryConfig` 链路/转发/时间同步字段，非法值必须在启动前抛错） | 否 |
-| `tests/test_telemetry.py` | broker 订阅推送、内插/外推、历史节流、`FlightMode(IntEnum)` 与 `TIMESYNC` 诊断不插值、遥测速率下发、`forward_addresses` 转发装配、`log_subscribe` 溢出计数与原生会话释放 | 否 |
-| `tests/test_mavsdk_raw_protocol.py` | 基于真实进程内 MAVSDK 原生库与 `raw://` 内存通道的协议集成测试（标 `integration`，在 `offline` 层运行，零端口）：建连/断连重连/快速释放、`MissionRaw` 上传回读与 `start_mission()`、`is_mission_finished()` 边界对照、`MavlinkDirect` 源时标、`ForwardingOption.ON` 三方转发与 `log_subscribe` 溢出计数 | 否 |
+| `tests/test_telemetry.py` | broker 订阅推送、内插/外推、历史节流、`quaternion_to_euler_deg` 单四元数归一化与欧拉角派生（含奇异点与 SLERP 一致性）、`FlightMode(IntEnum)` 与 `TIMESYNC` 诊断不插值、3 条遥测速率下发、`forward_addresses` 转发装配、`log_subscribe` 溢出计数与原生会话释放 | 否 |
+| `tests/test_mavsdk_raw_protocol.py` | 基于真实进程内 MAVSDK 原生库与 `raw://` 内存通道的协议集成测试（标 `integration`，在 `offline` 层运行，零端口）：建连/断连重连/快速释放、`MissionRaw` 上传回读与 `start_mission()`、`is_mission_finished()` 边界对照、`MavlinkDirect` 源时标与四元数流自动派生欧拉角、`ForwardingOption.ON` 三方转发与 `log_subscribe` 溢出计数 | 否 |
 | `tests/test_alignment.py` | 对齐器 lag 语义、等待上限、外推标记、超时策略 | 否 |
 | `tests/test_buffer.py` | 环形缓冲容量/驱逐、复用缓冲区必须拷贝、`AlignmentWriter` 逐帧入库 | 否 |
 | `tests/test_runtime_factory.py` | 真实组件装配阶段开关与任务视频 writer 起飞门控 | 否 |

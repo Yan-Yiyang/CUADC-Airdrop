@@ -140,11 +140,24 @@ def test_source_clock_restart_does_not_reuse_held_old_attitude():
     assert broker.get_snapshot_at(100.20) is None
 
 
-def test_quaternion_timestamp_is_its_own_not_euler_timestamp():
-    snapshot = TelemetrySnapshot(attitude_timestamp_us=123)
-    snapshot.update_attitude_quaternion(SimpleNamespace(w=1, x=0, y=0, z=0, timestamp_us=456))
+def test_quaternion_update_sets_timestamp_and_derives_euler():
+    import math
+
+    snapshot = TelemetrySnapshot()
+    assert not hasattr(snapshot, "attitude_timestamp_us")
+    snapshot.update_attitude_quaternion(
+        SimpleNamespace(
+            w=math.cos(math.pi / 4),
+            x=0.0,
+            y=0.0,
+            z=math.sin(math.pi / 4),
+            timestamp_us=456,
+        )
+    )
     assert snapshot.quaternion_timestamp_us == 456
-    assert snapshot.attitude_timestamp_us == 123
+    assert snapshot.roll_deg == pytest.approx(0.0, abs=1e-9)
+    assert snapshot.pitch_deg == pytest.approx(0.0, abs=1e-9)
+    assert snapshot.yaw_deg == pytest.approx(90.0, abs=1e-9)
 
 
 def test_quaternion_slerp_and_euler_are_consistent():
@@ -183,12 +196,6 @@ def test_raw_position_stream_retains_boot_timestamp():
             return "home"
 
         def unsubscribe_home(self, handle):
-            unsubscribed.append(handle)
-
-        def subscribe_attitude_euler(self, _cb):
-            return "euler"
-
-        def unsubscribe_attitude_euler(self, handle):
             unsubscribed.append(handle)
 
         def subscribe_attitude_quaternion(self, _cb):

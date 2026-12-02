@@ -8,7 +8,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 
-from .models import TelemetrySnapshot
+from .models import TelemetrySnapshot, quaternion_to_euler_deg
 
 
 class SourceHistory:
@@ -129,11 +129,9 @@ class SourceHistory:
             setattr(
                 result, stamp_name, getattr(evaluated, stamp_name) if mode == "nearest" else start
             )
-        # 欧拉角从同一四元数推导，避免另外一条 Euler 流再次混入。
+        # 欧拉角由归一化四元数统一派生，与实时快照及普通插值共用同一换算实现。
         w, x, y, z = (getattr(result, "quaternion_" + k) for k in "wxyz")
-        result.roll_deg = math.degrees(math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
-        result.pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))))
-        result.yaw_deg = math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+        result.roll_deg, result.pitch_deg, result.yaw_deg = quaternion_to_euler_deg(w, x, y, z)
         result.alignment_source_timestamp_us = round(source)
         result.timestamp = timestamp
         return result

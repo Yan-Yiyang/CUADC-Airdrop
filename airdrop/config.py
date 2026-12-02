@@ -87,6 +87,7 @@ class TelemetryConfig:
     速率字段是**请求给飞控的上发频率**。它们直接决定帧-遥测内插的上限精度：
     固定翼 15~20 m/s 平飞时，位置流 1Hz 的内插误差是米级，10Hz 降到分米级；
     姿态流变化更快，20m 高度下 1° 姿态误差 ≈0.35m 地面误差，所以要求 ≥30Hz。
+    姿态统一订阅单四元数流（``quaternion_rate_hz``），欧拉角由归一化四元数派生。
     速率由 :class:`~airdrop.telemetry.MavsdkThread` 在连接就绪后经 ``set_rate_*``
     统一下发（见其 ``_apply_telemetry_rates``）；单条速率失败只记日志，不中断连接。
 
@@ -106,10 +107,9 @@ class TelemetryConfig:
     reconnect: bool = True
     reconnect_delay: float = 5.0
 
-    # 遥测订阅速率（Hz）
+    # 遥测订阅速率（Hz）；姿态仅请求四元数流，欧拉角由四元数统一派生
     position_rate_hz: float = 10.0
     position_velocity_ned_rate_hz: float = 10.0
-    attitude_rate_hz: float = 30.0
     quaternion_rate_hz: float = 30.0
     # 正式路径按字段源时标对齐；False 仅用于复现旧接收时刻混合的缺陷。
     source_time_alignment: bool = True
@@ -743,7 +743,6 @@ class Config:
         for name in (
             "position_rate_hz",
             "position_velocity_ned_rate_hz",
-            "attitude_rate_hz",
             "quaternion_rate_hz",
         ):
             value = getattr(t, name)

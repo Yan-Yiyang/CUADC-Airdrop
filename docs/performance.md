@@ -48,10 +48,10 @@ UDP 没有流结束标志。接收器被有界停止时，容器可能未写出�
 
 排查QGC窗口异常时，应将同次编码流的本地文件与窗口录屏按画面编号匹配，再结合接收日志判断问题位于合成、RTP接收、解码、显示还是屏幕录制。发布邮箱丢弃为零不证明UDP接收零丢包；容器FPS也不证明实际发布速度。历史素材回放不验证真实设备和现场网络端到端延迟。
 
-## 姿态订阅评估
+## 姿态订阅与单四元数流
 
-当前仍同时请求和订阅欧拉角与四元数。PX4 的 `ATTITUDE` 和 `ATTITUDE_QUATERNION` 均来自同一 `vehicle_attitude`，欧拉角由四元数换算得到，并非独立姿态估计。对本项目固定翼的姿态、投影、标定和显示用途，可收敛为仅订阅四元数。
+PX4 的 `ATTITUDE` 与 `ATTITUDE_QUATERNION` 均来自同一 `vehicle_attitude`，欧拉角由四元数换算得到，并非独立姿态估计。当前已收敛为仅请求并订阅四元数姿态流（`TelemetryConfig.quaternion_rate_hz`，不再单独请求或订阅欧拉角流），以 `quaternion_timestamp_us` 作为唯一姿态源时标。
 
-实施时保留 `roll_deg/pitch_deg/yaw_deg` 业务字段，在最新快照和源时标插值后都从归一化四元数派生，统一时间参照。当前源时标插值已会派生 Euler，但最新快照仍依赖独立 Euler 流，因此只删订阅会让部分业务字段停更；须一并调整字段来源与姿态时标命名。验收覆盖 q/−q、非单位四元数、航向跨界及接近俯仰奇异点时的旋转等价性。
+`TelemetrySnapshot` 仍保留 `roll_deg`、`pitch_deg`、`yaw_deg` 业务字段：实时更新、历史 SLERP 插值与源时标对齐三处统一经 `quaternion_to_euler_deg` 从归一化四元数派生欧拉角，保证同一时刻四元数与欧拉角旋转矩阵等价，并拒绝非有限或零模长四元数输入（回归覆盖 q/−q、非单位四元数、±180° 航向跨界及接近 ±90° 俯仰奇异点）。
 
-移除本程序的 Euler 请求/订阅可以减少重复处理；只有飞控实际减少 `ATTITUDE` 发布时才有链路带宽收益。共享链路上的 QGC 可能仍需该消息，须按实际发送频率验证，不能直接把客户端少一个订阅当作串口节省。四元数和消息坐标约定见 [MAVLink 姿态定义](https://mavlink.io/en/messages/common.html#ATTITUDE_QUATERNION)。
+仅订阅四元数减少了本进程的重复解码与回调处理；链路层带宽收益取决于飞控是否实际降低 `ATTITUDE` 发送频率。共享链路上的 QGC 可能仍需该消息，带宽变化须按实测发送频率核验，不能将客户端少一条订阅直接等同于串口带宽节省。四元数与消息坐标约定见 [MAVLink 姿态定义](https://mavlink.io/en/messages/common.html#ATTITUDE_QUATERNION)。

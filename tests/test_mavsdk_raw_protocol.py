@@ -40,6 +40,7 @@ from mavsdk.plugins.telemetry_server import VelocityNed as ServerVelocityNed
 from airdrop.mission.items import MissionItem
 from airdrop.telemetry import DroneController, MavsdkThread, TelemetryBroker
 from airdrop.telemetry._sdk_logging import SDK_LOGGER, handle_sdk_log
+from airdrop.telemetry.models import quaternion_to_euler_deg
 
 pytestmark = pytest.mark.integration
 
@@ -494,6 +495,25 @@ def test_mavlink_direct_source_time_alignment_and_quaternion_stream(
         assert latest.down_m == pytest.approx(-30.0)
         assert latest.quaternion_w == pytest.approx(half_sqrt2, abs=1e-4)
         assert latest.quaternion_z == pytest.approx(half_sqrt2, abs=1e-4)
+        assert (
+            latest.quaternion_w is not None
+            and latest.quaternion_x is not None
+            and latest.quaternion_y is not None
+            and latest.quaternion_z is not None
+            and latest.roll_deg is not None
+            and latest.pitch_deg is not None
+            and latest.yaw_deg is not None
+        )
+        assert (latest.roll_deg, latest.pitch_deg, latest.yaw_deg) == pytest.approx(
+            quaternion_to_euler_deg(
+                latest.quaternion_w,
+                latest.quaternion_x,
+                latest.quaternion_y,
+                latest.quaternion_z,
+            ),
+            abs=1e-6,
+        )
+        assert latest.yaw_deg == pytest.approx(90.0, abs=1e-2)
         t2 = latest.quaternion_received_at
         assert t2 is not None and t2 > t1
 
@@ -503,6 +523,82 @@ def test_mavlink_direct_source_time_alignment_and_quaternion_stream(
         assert 1_000_000 <= aligned.alignment_source_timestamp_us <= 1_100_000
         assert aligned.north_m == pytest.approx(11.0, abs=0.2)
         assert aligned.yaw_deg == pytest.approx(45.0, abs=2.0)
+        assert (
+            aligned.quaternion_w is not None
+            and aligned.quaternion_x is not None
+            and aligned.quaternion_y is not None
+            and aligned.quaternion_z is not None
+            and aligned.roll_deg is not None
+            and aligned.pitch_deg is not None
+            and aligned.yaw_deg is not None
+        )
+        assert (aligned.roll_deg, aligned.pitch_deg, aligned.yaw_deg) == pytest.approx(
+            quaternion_to_euler_deg(
+                aligned.quaternion_w,
+                aligned.quaternion_x,
+                aligned.quaternion_y,
+                aligned.quaternion_z,
+            ),
+            abs=1e-6,
+        )
+
+        # 再发送一组三维耦合姿态四元数（不发送欧拉角 ATTITUDE），验证自动派生全部三个欧拉角。
+        hr, hp, hy = math.radians(20.0) / 2.0, math.radians(-15.0) / 2.0, math.radians(60.0) / 2.0
+        cr, sr = math.cos(hr), math.sin(hr)
+        cp, sp = math.cos(hp), math.sin(hp)
+        cy, sy = math.cos(hy), math.sin(hy)
+        q1 = cr * cp * cy + sr * sp * sy
+        q2 = sr * cp * cy - cr * sp * sy
+        q3 = cr * sp * cy + sr * cp * sy
+        q4 = cr * cp * sy - sr * sp * cy
+        ap_direct.send_message(
+            MavlinkMessage(
+                "ATTITUDE_QUATERNION",
+                1,
+                1,
+                0,
+                0,
+                json.dumps(
+                    {
+                        "time_boot_ms": 1200,
+                        "q1": q1,
+                        "q2": q2,
+                        "q3": q3,
+                        "q4": q4,
+                        "rollspeed": 0.0,
+                        "pitchspeed": 0.0,
+                        "yawspeed": 0.0,
+                        "repr_offset_q": [0.0, 0.0, 0.0, 0.0],
+                    }
+                ),
+            )
+        )
+        assert _wait_until(
+            lambda: broker.get_snapshot().quaternion_timestamp_us == 1_200_000,
+            timeout=3.0,
+        )
+        coupled = broker.get_snapshot()
+        assert (
+            coupled.quaternion_w is not None
+            and coupled.quaternion_x is not None
+            and coupled.quaternion_y is not None
+            and coupled.quaternion_z is not None
+            and coupled.roll_deg is not None
+            and coupled.pitch_deg is not None
+            and coupled.yaw_deg is not None
+        )
+        assert (coupled.roll_deg, coupled.pitch_deg, coupled.yaw_deg) == pytest.approx(
+            quaternion_to_euler_deg(
+                coupled.quaternion_w,
+                coupled.quaternion_x,
+                coupled.quaternion_y,
+                coupled.quaternion_z,
+            ),
+            abs=1e-6,
+        )
+        assert coupled.roll_deg == pytest.approx(20.0, abs=1e-2)
+        assert coupled.pitch_deg == pytest.approx(-15.0, abs=1e-2)
+        assert coupled.yaw_deg == pytest.approx(60.0, abs=1e-2)
     finally:
         mav.stop(timeout=3.0)
         bus.close()

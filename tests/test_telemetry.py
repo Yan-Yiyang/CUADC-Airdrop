@@ -15,12 +15,16 @@ import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import pytest
 from mavsdk import ForwardingOption, LogLevel, TimesyncStatus
 from mavsdk.plugins.telemetry import FlightMode
 
 from airdrop import Command, MavsdkThread, TelemetryBroker, TelemetrySnapshot
 from airdrop.config import TelemetryConfig
+from airdrop.georef.camera import euler_to_matrix
+from airdrop.georef.project import quaternion_to_matrix
+from airdrop.telemetry.models import quaternion_to_euler_deg
 
 
 class Fake:
@@ -45,22 +49,51 @@ def make_position(lat, lon, abs_alt, rel_alt):
     return p
 
 
-def make_euler(roll, pitch, yaw, ts_us=0):
-    e = Fake()
-    e.roll_deg = roll
-    e.pitch_deg = pitch
-    e.yaw_deg = yaw
-    e.timestamp_us = ts_us
-    return e
-
-
-def make_quat(w, x, y, z):
+def make_quat(
+    w: float,
+    x: float,
+    y: float,
+    z: float,
+    ts_us: int | None = None,
+) -> Fake:
     q = Fake()
     q.w = w
     q.x = x
     q.y = y
     q.z = z
+    if ts_us is not None:
+        q.timestamp_us = ts_us
     return q
+
+
+def euler_to_quat_tuple(
+    roll_deg: float,
+    pitch_deg: float,
+    yaw_deg: float,
+) -> tuple[float, float, float, float]:
+    """按 3-2-1（Z-Y-X）约定将欧拉角转换为单位四元数 ``(w, x, y, z)``。"""
+    half_r = math.radians(roll_deg) * 0.5
+    half_p = math.radians(pitch_deg) * 0.5
+    half_y = math.radians(yaw_deg) * 0.5
+    cr, sr = math.cos(half_r), math.sin(half_r)
+    cp, sp = math.cos(half_p), math.sin(half_p)
+    cy, sy = math.cos(half_y), math.sin(half_y)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+
+
+def make_quat_from_euler(
+    roll_deg: float,
+    pitch_deg: float,
+    yaw_deg: float,
+    ts_us: int | None = None,
+) -> Fake:
+    w, x, y, z = euler_to_quat_tuple(roll_deg, pitch_deg, yaw_deg)
+    return make_quat(w, x, y, z, ts_us=ts_us)
 
 
 def make_wind(x, y, z, alt_msl=100.0):
@@ -235,7 +268,7 @@ def test_position_velocity_receive_time_is_only_refreshed_by_its_stream(
     received = broker.update_local_position_velocity(position, velocity)
     assert received.position_velocity_received_at == received.timestamp
 
-    refreshed = broker.update_attitude_euler(make_euler(1.0, 2.0, 3.0))
+    refreshed = broker.update_attitude_quaternion(make_quat_from_euler(1.0, 2.0, 3.0))
     assert refreshed.timestamp >= received.timestamp
     assert refreshed.position_velocity_received_at == received.position_velocity_received_at
     nearest = broker.get_snapshot_at(refreshed.timestamp, mode="nearest")
@@ -284,8 +317,8 @@ def test_broker_snapshot_interpolation_subscribe(broker: TelemetryBroker, receiv
 
     # 订阅推送（前两次 yaw 为 None）
     assert received == [None, None]
-    broker.update_attitude_euler(make_euler(1.0, 2.0, 90.0, 123))
-    assert received[-1] == 90.0
+    broker.update_attitude_quaternion(make_quat_from_euler(1.0, 2.0, 90.0, ts_us=123))
+    assert received[-1] == pytest.approx(90.0, abs=1e-6)
 
     broker.reset()
     assert broker.get_snapshot_at(time.time()) is None
@@ -306,11 +339,12 @@ def test_wait_next_snapshot(broker: TelemetryBroker) -> None:
     thread = threading.Thread(target=waiter)
     thread.start()
     time.sleep(0.1)
-    broker.update_attitude_euler(make_euler(10.0, 0.0, 45.0, 456))
+    broker.update_attitude_quaternion(make_quat_from_euler(10.0, 0.0, 45.0, ts_us=456))
     thread.join(timeout=3.0)
 
     assert got and got[0] is not None
-    assert got[0].roll_deg == 10.0
+    assert got[0].roll_deg == pytest.approx(10.0, abs=1e-6)
+    assert got[0].yaw_deg == pytest.approx(45.0, abs=1e-6)
 
 
 def test_query_mode_validation(broker: TelemetryBroker) -> None:
@@ -341,14 +375,29 @@ def test_history_throttle() -> None:
 
 def test_angle_wrap_interpolation() -> None:
     broker = TelemetryBroker(history_maxlen=100, history_interval=0.0)
-    s1 = broker.update_attitude_euler(make_euler(0.0, 0.0, 179.0, 1))
+    s1 = broker.update_attitude_quaternion(make_quat_from_euler(0.0, 0.0, 179.0, ts_us=1))
     time.sleep(0.01)
-    s2 = broker.update_attitude_euler(make_euler(0.0, 0.0, -179.0, 2))
+    s2 = broker.update_attitude_quaternion(make_quat_from_euler(0.0, 0.0, -179.0, ts_us=2))
 
     # 179° 与 -179° 的中点应接近 ±180°，而不是朴素线性插值得到的 0°
     snap = broker.get_snapshot_at((s1.timestamp + s2.timestamp) / 2)
     assert snap is not None and snap.yaw_deg is not None
     assert abs(abs(snap.yaw_deg) - 180.0) < 1.0
+    assert (
+        snap.roll_deg is not None
+        and snap.pitch_deg is not None
+        and snap.quaternion_w is not None
+        and snap.quaternion_x is not None
+        and snap.quaternion_y is not None
+        and snap.quaternion_z is not None
+    )
+    assert np.allclose(
+        euler_to_matrix(snap.roll_deg, snap.pitch_deg, snap.yaw_deg),
+        quaternion_to_matrix(
+            snap.quaternion_w, snap.quaternion_x, snap.quaternion_y, snap.quaternion_z
+        ),
+        atol=1e-9,
+    )
 
 
 def test_wall_clock_regression_does_not_freeze_or_corrupt_history(
@@ -591,6 +640,183 @@ def test_quaternion_sign_flip() -> None:
     snap = broker.get_snapshot_at((s1.timestamp + s2.timestamp) / 2)
     assert snap is not None and snap.quaternion_w is not None
     assert abs(abs(snap.quaternion_w) - 1.0) < 0.01
+
+
+def test_single_quaternion_architecture_removes_legacy_euler_interfaces() -> None:
+    """姿态流收敛至单四元数后，不得残留欧拉角更新接口、独立欧拉时标与速率参数。"""
+    assert not hasattr(TelemetrySnapshot, "update_attitude_euler")
+    assert not hasattr(TelemetryBroker, "update_attitude_euler")
+    assert "attitude_timestamp_us" not in TelemetrySnapshot.__dataclass_fields__
+    assert not hasattr(MavsdkThread(), "attitude_rate_hz")
+
+
+def test_quaternion_to_euler_deg_covers_sign_non_unit_wrap_and_gimbal_lock() -> None:
+    """``quaternion_to_euler_deg`` 在反号、非单位、±180° 航向跨界与 ±90° 奇异点处均与旋转矩阵等价。"""
+    regular_cases = [
+        (0.0, 0.0, 0.0),
+        (15.0, -20.0, 45.0),
+        (-35.0, 42.0, -135.0),
+        (170.0, 10.0, -175.0),
+        # ±180° 航向跨界
+        (0.0, 0.0, 179.9),
+        (0.0, 0.0, -179.9),
+        (0.0, 0.0, 180.0),
+        (12.0, -8.0, 179.5),
+        (12.0, -8.0, -179.5),
+    ]
+    for roll_deg, pitch_deg, yaw_deg in regular_cases:
+        q = euler_to_quat_tuple(roll_deg, pitch_deg, yaw_deg)
+        euler = quaternion_to_euler_deg(*q)
+        neg_euler = quaternion_to_euler_deg(*(-c for c in q))
+        scaled_euler = quaternion_to_euler_deg(*(3.7 * c for c in q))
+
+        assert np.allclose(euler_to_matrix(*euler), quaternion_to_matrix(*q), atol=1e-9)
+        assert np.allclose(euler_to_matrix(*neg_euler), quaternion_to_matrix(*q), atol=1e-9)
+        assert scaled_euler == pytest.approx(euler, abs=1e-9)
+        assert neg_euler == pytest.approx(euler, abs=1e-9)
+
+    # 非单位四元数写入快照时应归一化存储，并同步派生一致的欧拉角。
+    q_unit = euler_to_quat_tuple(18.0, -24.0, 132.0)
+    snap = TelemetrySnapshot()
+    snap.update_attitude_quaternion(make_quat(*(4.5 * c for c in q_unit), ts_us=789))
+    assert snap.quaternion_timestamp_us == 789
+    assert (
+        snap.quaternion_w is not None
+        and snap.quaternion_x is not None
+        and snap.quaternion_y is not None
+        and snap.quaternion_z is not None
+        and snap.roll_deg is not None
+        and snap.pitch_deg is not None
+        and snap.yaw_deg is not None
+    )
+    stored_norm = math.hypot(
+        snap.quaternion_w, snap.quaternion_x, snap.quaternion_y, snap.quaternion_z
+    )
+    assert stored_norm == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(
+        euler_to_matrix(snap.roll_deg, snap.pitch_deg, snap.yaw_deg),
+        quaternion_to_matrix(*q_unit),
+        atol=1e-9,
+    )
+
+    # ±90° 俯仰万向节锁奇异点（含精确奇异点与近奇异点）均应给出有限值且旋转矩阵等价。
+    exact_gimbal_cases = [
+        (0.0, 90.0, 0.0),
+        (25.0, 90.0, -40.0),
+        (-60.0, 90.0, 130.0),
+        (0.0, -90.0, 0.0),
+        (35.0, -90.0, 70.0),
+        (-110.0, -90.0, -150.0),
+    ]
+    for roll_deg, pitch_deg, yaw_deg in exact_gimbal_cases:
+        q = euler_to_quat_tuple(roll_deg, pitch_deg, yaw_deg)
+        for variant in (q, tuple(-c for c in q), tuple(2.5 * c for c in q)):
+            got = quaternion_to_euler_deg(*variant)
+            assert all(math.isfinite(angle) for angle in got)
+            assert got[0] == pytest.approx(0.0, abs=1e-9)
+            assert got[1] == pytest.approx(pitch_deg, abs=1e-9)
+            assert np.allclose(euler_to_matrix(*got), quaternion_to_matrix(*variant), atol=1e-9)
+
+    for roll_deg, pitch_deg, yaw_deg in (
+        (18.0, 90.0 - 1e-7, -55.0),
+        (-22.0, -90.0 + 1e-7, 125.0),
+    ):
+        q = euler_to_quat_tuple(roll_deg, pitch_deg, yaw_deg)
+        got = quaternion_to_euler_deg(*q)
+        assert all(math.isfinite(angle) for angle in got)
+        assert np.allclose(euler_to_matrix(*got), quaternion_to_matrix(*q), atol=1e-6)
+
+
+def test_invalid_quaternions_rejected_and_do_not_pollute_broker_history(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """零模长、近零与非有限四元数应被拒绝，代理侧仅限频告警且不污染快照和历史。"""
+    invalid_samples = [
+        (0.0, 0.0, 0.0, 0.0),
+        (1e-13, 0.0, 0.0, 0.0),
+        (float("nan"), 0.0, 0.0, 0.0),
+        (1.0, float("nan"), 0.0, 0.0),
+        (float("inf"), 0.0, 0.0, 0.0),
+        (0.0, 0.0, float("-inf"), 0.0),
+    ]
+    for bad in invalid_samples:
+        with pytest.raises(ValueError):
+            quaternion_to_euler_deg(*bad)
+        snap = TelemetrySnapshot()
+        with pytest.raises(ValueError):
+            snap.update_attitude_quaternion(make_quat(*bad, ts_us=123))
+        assert snap.quaternion_w is None and snap.yaw_deg is None
+
+    broker = TelemetryBroker(history_maxlen=16, history_interval=0.0)
+    valid = broker.update_attitude_quaternion(make_quat_from_euler(12.0, -18.0, 65.0, ts_us=1000))
+    assert len(broker._history) == 1
+
+    with caplog.at_level(logging.WARNING, logger="airdrop.telemetry.broker"):
+        for idx, bad in enumerate(invalid_samples):
+            returned = broker.update_attitude_quaternion(make_quat(*bad, ts_us=2000 + idx))
+            assert returned.quaternion_w == valid.quaternion_w
+            assert returned.quaternion_x == valid.quaternion_x
+            assert returned.quaternion_y == valid.quaternion_y
+            assert returned.quaternion_z == valid.quaternion_z
+            assert returned.roll_deg == valid.roll_deg
+            assert returned.pitch_deg == valid.pitch_deg
+            assert returned.yaw_deg == valid.yaw_deg
+            assert returned.quaternion_timestamp_us == 1000
+
+    assert len(broker._history) == 1
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "四元数" in r.message]
+    assert len(warnings) == 1, "连续非法四元数样本应走限频告警而非每帧刷屏"
+
+
+def test_broker_blend_locked_euler_strictly_matches_slerped_quaternion() -> None:
+    """墙钟内插 ``_blend_locked`` 产出的欧拉角必须与 slerp 后四元数换算结果严格一致。"""
+    pairs = [
+        ((25.0, -30.0, 170.0), (-20.0, 40.0, -165.0)),
+        ((30.0, 82.0, -140.0), (-15.0, 90.0, 50.0)),
+    ]
+    for start_euler, end_euler in pairs:
+        broker = TelemetryBroker(
+            history_maxlen=16, history_interval=0.0, source_time_alignment=False
+        )
+        s1 = broker.update_attitude_quaternion(make_quat_from_euler(*start_euler, ts_us=1000))
+        time.sleep(0.02)
+        s2 = broker.update_attitude_quaternion(make_quat_from_euler(*end_euler, ts_us=2000))
+        assert s2.timestamp > s1.timestamp
+
+        for frac in (0.25, 0.5, 0.75):
+            snap = broker.get_snapshot_at(
+                s1.timestamp + frac * (s2.timestamp - s1.timestamp),
+                mode="interpolate",
+            )
+            assert snap is not None
+            assert (
+                snap.quaternion_w is not None
+                and snap.quaternion_x is not None
+                and snap.quaternion_y is not None
+                and snap.quaternion_z is not None
+                and snap.roll_deg is not None
+                and snap.pitch_deg is not None
+                and snap.yaw_deg is not None
+            )
+            expected = quaternion_to_euler_deg(
+                snap.quaternion_w,
+                snap.quaternion_x,
+                snap.quaternion_y,
+                snap.quaternion_z,
+            )
+            assert (snap.roll_deg, snap.pitch_deg, snap.yaw_deg) == pytest.approx(
+                expected, abs=1e-9
+            )
+            assert np.allclose(
+                euler_to_matrix(snap.roll_deg, snap.pitch_deg, snap.yaw_deg),
+                quaternion_to_matrix(
+                    snap.quaternion_w,
+                    snap.quaternion_x,
+                    snap.quaternion_y,
+                    snap.quaternion_z,
+                ),
+                atol=1e-9,
+            )
 
 
 def test_history_bisect_at_scale() -> None:
@@ -861,10 +1087,10 @@ def test_sdk_log_bridge_maps_levels_reference_counts_and_notifies_overflow(
 
 
 # ----------------------------------------------------------------------
-# 连接就绪后下发遥测速率（set_rate_*，纯同步）
+# 连接就绪后下发遥测速率（set_rate_*，纯同步，仅 3 条流）
 # ----------------------------------------------------------------------
 def test_apply_telemetry_rates_calls_set_rate_with_configured_hz() -> None:
-    """_apply_telemetry_rates 应按配置同步下发各字段的遥测速率。"""
+    """_apply_telemetry_rates 仅下发位置、NED 位置速度与姿态四元数 3 条速率流。"""
     calls: dict[str, float] = {}
 
     class _T:
@@ -886,7 +1112,6 @@ def test_apply_telemetry_rates_calls_set_rate_with_configured_hz() -> None:
     config = TelemetryConfig(
         position_rate_hz=10.0,
         position_velocity_ned_rate_hz=12.0,
-        attitude_rate_hz=30.0,
         quaternion_rate_hz=100.0,
     )
     mav = MavsdkThread.from_config(
@@ -894,7 +1119,8 @@ def test_apply_telemetry_rates_calls_set_rate_with_configured_hz() -> None:
     )
     mav._apply_telemetry_rates(FakeDrone())
 
-    assert calls == {"position": 10.0, "pvn": 12.0, "euler": 30.0, "quat": 100.0}
+    assert calls == {"position": 10.0, "pvn": 12.0, "quat": 100.0}
+    assert "euler" not in calls
 
 
 def test_apply_telemetry_rates_skips_when_rate_is_none() -> None:
@@ -923,7 +1149,7 @@ def test_apply_telemetry_rates_skips_when_rate_is_none() -> None:
 
 
 def test_apply_telemetry_rates_swallows_individual_failures() -> None:
-    """单条 set_rate 失败不应影响其他流下发。"""
+    """单条 set_rate 失败不应影响其余 2 条流下发，且不请求欧拉角速率。"""
     calls: list[str] = []
 
     class _T:
@@ -945,10 +1171,10 @@ def test_apply_telemetry_rates_swallows_individual_failures() -> None:
     config = TelemetryConfig(
         position_rate_hz=10.0,
         position_velocity_ned_rate_hz=10.0,
-        attitude_rate_hz=30.0,
+        quaternion_rate_hz=30.0,
     )
     mav = MavsdkThread.from_config(
         config, broker=TelemetryBroker(source_time_alignment=config.source_time_alignment)
     )
     mav._apply_telemetry_rates(FakeDrone())
-    assert "position" in calls and "euler" in calls and "quat" in calls
+    assert calls == ["position", "quat"]

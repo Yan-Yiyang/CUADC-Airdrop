@@ -159,7 +159,6 @@ class MavsdkThread:
         reconnect_delay: float = 5.0,
         position_rate_hz: float | None = None,
         position_velocity_ned_rate_hz: float | None = None,
-        attitude_rate_hz: float | None = None,
         quaternion_rate_hz: float | None = None,
         source_time_alignment: bool | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -191,7 +190,6 @@ class MavsdkThread:
         # 遥测速率（None 或非正数表示不下发，沿用飞控默认）。
         self.position_rate_hz = position_rate_hz
         self.position_velocity_ned_rate_hz = position_velocity_ned_rate_hz
-        self.attitude_rate_hz = attitude_rate_hz
         self.quaternion_rate_hz = quaternion_rate_hz
         self.source_time_alignment = self.broker.source_time_alignment
         self._on_event = on_event
@@ -243,7 +241,6 @@ class MavsdkThread:
             reconnect_delay=config.reconnect_delay,
             position_rate_hz=config.position_rate_hz,
             position_velocity_ned_rate_hz=config.position_velocity_ned_rate_hz,
-            attitude_rate_hz=config.attitude_rate_hz,
             quaternion_rate_hz=config.quaternion_rate_hz,
             source_time_alignment=config.source_time_alignment,
             on_event=on_event,
@@ -788,7 +785,6 @@ class MavsdkThread:
                 self.position_velocity_ned_rate_hz,
                 drone.telemetry.set_rate_position_velocity_ned,
             ),
-            ("attitude_euler", self.attitude_rate_hz, drone.telemetry.set_rate_attitude_euler),
             (
                 "attitude_quaternion",
                 self.quaternion_rate_hz,
@@ -830,10 +826,6 @@ class MavsdkThread:
             if not session_ended.is_set():
                 self.broker.update_home_position(home)
 
-        def on_attitude_euler(euler: Any, _ud: Any = None) -> None:
-            if not session_ended.is_set():
-                self.broker.update_attitude_euler(euler)
-
         def on_attitude_quaternion(quaternion: Any, _ud: Any = None) -> None:
             if not session_ended.is_set():
                 self.broker.update_attitude_quaternion(quaternion)
@@ -858,11 +850,6 @@ class MavsdkThread:
 
         register(telemetry.subscribe_position, telemetry.unsubscribe_position, on_position)
         register(telemetry.subscribe_home, telemetry.unsubscribe_home, on_home)
-        register(
-            telemetry.subscribe_attitude_euler,
-            telemetry.unsubscribe_attitude_euler,
-            on_attitude_euler,
-        )
         register(
             telemetry.subscribe_attitude_quaternion,
             telemetry.unsubscribe_attitude_quaternion,
