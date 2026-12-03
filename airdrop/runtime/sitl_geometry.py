@@ -160,7 +160,7 @@ RECORD = True
 VIDEO_WAIT_S = 25.0
 #: 遥测/原点就绪的上限（秒）
 READY_TIMEOUT_S = 60.0
-#: lag 扫描的候选值（秒）：覆盖 SITL 实测的 ≈0.49 s 与真机量级
+#: lag 扫描的候选值（秒）：覆盖 SITL 默认与真机常见延时量级
 LAG_SWEEP_S = tuple(round(0.02 * index, 2) for index in range(0, 31))
 
 
