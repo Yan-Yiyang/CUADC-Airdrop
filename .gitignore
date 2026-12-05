@@ -14,6 +14,8 @@ coverage.xml
 htmlcov/
 
 # 环境、编辑器与本地记录
+.px4_fw_watch_state.json
+.px4_fw_watch_state.json.tmp
 .venv/
 venv/
 env/

@@ -82,3 +82,4 @@ Windows 下优先使用仓库已有 `.venv`：
 | 弹道数据记录与拟合 | [`docs/ballistics_fit.md`](docs/ballistics_fit.md) |
 | 仿真环境与子模块管理 | [`docs/simulation_world.md`](docs/simulation_world.md)、[`vendor/airdrop-sim/README.md`](vendor/airdrop-sim/README.md)、[`docs/tool_repositories.md`](docs/tool_repositories.md) |
 | 开发、提交、发布与待完成验证 | [`docs/development.md`](docs/development.md)、[`docs/validation.md`](docs/validation.md) |
+| PX4 固定翼缺陷监测（GitHub Actions 邮件） | [`docs/px4_fw_watch.md`](docs/px4_fw_watch.md) |

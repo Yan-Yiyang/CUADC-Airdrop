@@ -1,0 +1,81 @@
+name: PX4 Fixed-Wing Bug Watch
+
+# 周期性监测 PX4/PX4-Autopilot 的固定翼相关缺陷，核验修复是否进入目标发布分支，
+# 并以邮件（主题前缀 [PX4-FW-Watch]）推送给下游邮件触发任务做风险研判。
+on:
+  schedule:
+    # 每天 UTC 16:30（北京时间次日 00:30）运行
+    - cron: "30 16 * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "回溯天数；留空则按状态文件增量拉取（首次运行默认 7 天）"
+        required: false
+        default: ""
+      target_branches:
+        description: "核验回移植的目标分支（逗号分隔）"
+        required: false
+        default: "release/1.17,release/1.18"
+      dry_run:
+        description: "仅打印邮件内容，不发送"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: px4-fw-watch
+  cancel-in-progress: false
+
+jobs:
+  watch-px4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # 只取监测脚本所在目录，避免把无关文件拉进 runner
+          sparse-checkout: scripts
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Restore watch state cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .px4_fw_watch_state.json
+          key: px4-fw-watch-state-${{ github.run_id }}
+          restore-keys: |
+            px4-fw-watch-state-
+
+      - name: Fetch PX4 fixed-wing bugs and notify Gmail
+        env:
+          # 公开仓库只读访问，使用默认 GITHUB_TOKEN 即可获得更高速率限制
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMTP_USER: ${{ secrets.GMAIL_USER }}
+          SMTP_PASS: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.GMAIL_TO || secrets.GMAIL_USER }}
+          TARGET_BRANCHES: ${{ inputs.target_branches || 'release/1.17,release/1.18' }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          args=(--state-file .px4_fw_watch_state.json --branches "$TARGET_BRANCHES")
+          if [ -n "$LOOKBACK_DAYS" ]; then
+            args+=(--lookback-days "$LOOKBACK_DAYS")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python scripts/px4_fw_watch.py "${args[@]}"
+
+      - name: Save watch state cache
+        # 失败或 dry_run 试跑不落盘：否则会用新 run_id 存一份内容未变的缓存
+        if: success() && inputs.dry_run != true && hashFiles('.px4_fw_watch_state.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: .px4_fw_watch_state.json
+          key: px4-fw-watch-state-${{ github.run_id }}
