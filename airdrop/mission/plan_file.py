@@ -80,7 +80,7 @@ FW_DEFAULT_LAND_ANGLE_DEG = 8.0
 _GLIDE_SLOPE_MARGIN_DEG = 0.1
 
 #: 球面半径。**刻意**与 PX4 的 ``CONSTANTS_RADIUS_OF_EARTH`` 取同一个值
-#: （``PX4-Autopilot-1.17.0/src/lib/geo/geo.h``），让本地降落预检与飞控的
+#: （``PX4-Autopilot/src/lib/geo/geo.h``），让本地降落预检与飞控的
 #: ``get_distance_to_next_waypoint``（``geo.cpp``）用同一把尺子——
 #: **不要**换成 WGS84 椭球/``pyproj.Geod``，那会在门限边界附近与飞控的接受/拒绝不一致。
 _EARTH_RADIUS_M = 6371000.0

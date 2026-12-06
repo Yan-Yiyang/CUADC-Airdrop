@@ -67,7 +67,7 @@
 | `routes/` | 操作手本地 `.plan` 航线，按配置导入 | `recon.plan`、`land.plan`（由使用者准备） | 说明文件入库；航线忽略 |
 | `models/` | 本地模型权重与字典（**字典入库、权重不入库**） | `best2.pt`、`ppocr/*.pth`、`ppocr/ppocrv6_dict.txt` | 字典是；权重否 |
 | `.venv/` | 项目虚拟环境（由 uv 管理） | — | 否 |
-| `PX4-Autopilot-1.17.0/` | PX4 固件源码，**仅供查阅，禁止当项目代码修改** | — | 否 |
+| `PX4-Autopilot/` | PX4 固件源码，**仅供查阅，禁止当项目代码修改** | — | 否 |
 | `qgroundcontrol-master/` | QGC 地面站源码，同上（`MissionManager/LandingComplexItem.cc` 是 `.plan` 复杂项展开的权威依据） | — | 否 |
 | `flights/` | **运行期产物**：`record.dir` 默认值，每次飞行一个子目录 | 见 §5.1 | 否（已 ignore） |
 | 飞行记录目录内 `crops/`、`ocr_spool/` | 裁切 JPG、JSONL 索引及 OCR 磁盘积压 | — | 随飞行记录保留 |
@@ -104,7 +104,7 @@
 | `.coverage*`、`coverage.xml`、`htmlcov/` | 覆盖率产物 |
 | `.venv/`、`__pycache__/`、`*.py[cod]`、`.pytest_cache/` 等 | 环境与缓存 |
 | `.*-tmp/`、`pytest-cache-files-*/` | 本地临时演练目录与测试缓存目录 |
-| `PX4-Autopilot-1.17.0/`、`qgroundcontrol-master/` | 第三方参考源码目录 |
+| `PX4-Autopilot/`、`qgroundcontrol-master/` | 第三方参考源码目录 |
 
 注意：
 

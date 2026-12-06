@@ -62,7 +62,7 @@ line-length = 100
 target-version = "py314"
 # 排除只读第三方参考源码、虚拟环境、本地运行/模型/航线目录、独立子仓与测试临时目录
 extend-exclude = [
-    "PX4-Autopilot-1.17.0",
+    "PX4-Autopilot",
     "qgroundcontrol-master",
     ".venv",
     "flights",
@@ -182,7 +182,7 @@ exclude = [
     "**/.pytest_cache",
     "**/.ruff_cache",
     "**/.*",
-    "PX4-Autopilot-1.17.0",
+    "PX4-Autopilot",
     "qgroundcontrol-master",
     "flights",
     "models",
