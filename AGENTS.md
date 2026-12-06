@@ -18,7 +18,7 @@
 | `docs/` | 用户手册与按需查阅的专题文档 |
 | `routes/`、`models/` | 航线与本地模型数据 |
 | `vendor/` | 仿真、标定工具 Git 子模块（各自维护独立命令行、测试与指南） |
-| `PX4-Autopilot-1.17.0/`、`qgroundcontrol-master/` | 第三方只读参考源码（严禁修改） |
+| `PX4-Autopilot/`、`qgroundcontrol-master/` | 第三方只读参考源码（严禁修改） |
 
 ## 常用检查命令
 
@@ -64,7 +64,7 @@ Windows 下优先使用仓库已有 `.venv`：
 
 - **始终遵守**：保留用户已有改动；只编辑任务所需文件，避免无关重构；先查索引再按需阅读文档。
 - **先征求用户同意**：安装新工具或依赖（仅使用 `uv`）；重生成生成产物；重写远端 Git 历史。
-- **严禁执行**：使用 `pip`；修改 `PX4-Autopilot-1.17.0/` 或 `qgroundcontrol-master/`；将 `.local/`、本机资料或恢复备份提交至 Git；在 `airdrop/runtime/` 或 `tools/` 中自行实现命令行参数解析。
+- **严禁执行**：使用 `pip`；修改 `PX4-Autopilot/` 或 `qgroundcontrol-master/`；将 `.local/`、本机资料或恢复备份提交至 Git；在 `airdrop/runtime/` 或 `tools/` 中自行实现命令行参数解析。
 
 ## 文档索引（按需阅读）
 

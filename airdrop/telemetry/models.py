@@ -2,10 +2,51 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+_QUATERNION_MIN_NORM = 1e-12
+_GIMBAL_LOCK_SIN_PITCH = 1.0 - 1e-12
+
+
+def _normalize_quaternion(
+    w: float, x: float, y: float, z: float
+) -> tuple[float, float, float, float]:
+    """校验并单位化四元数；含非有限值或模长过小时抛出 ``ValueError``。"""
+    qw = float(w)
+    qx = float(x)
+    qy = float(y)
+    qz = float(z)
+    if not (math.isfinite(qw) and math.isfinite(qx) and math.isfinite(qy) and math.isfinite(qz)):
+        raise ValueError(f"四元数包含非有限分量: {(qw, qx, qy, qz)!r}")
+    norm = math.hypot(qw, qx, qy, qz)
+    if not math.isfinite(norm) or norm < _QUATERNION_MIN_NORM:
+        raise ValueError(f"四元数模长无效: {norm!r}")
+    return qw / norm, qx / norm, qy / norm, qz / norm
+
+
+def quaternion_to_euler_deg(w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
+    """将四元数按 3-2-1（Z-Y-X）约定换算为欧拉角 ``(roll_deg, pitch_deg, yaw_deg)``。
+
+    与 :func:`airdrop.georef.camera.euler_to_matrix` 及
+    :func:`airdrop.georef.project.quaternion_to_matrix` 保持一致；输入先校验并单位化，
+    含非有限值或模长小于 ``1e-12`` 时抛出 ``ValueError``。在俯仰角接近 ±90° 的
+    万向节锁奇异点处采用 ``roll=0`` 稳健分支，保证对应旋转矩阵等价。
+    """
+    qw, qx, qy, qz = _normalize_quaternion(w, x, y, z)
+    sinp = 2.0 * (qw * qy - qz * qx)
+    if abs(sinp) >= _GIMBAL_LOCK_SIN_PITCH:
+        roll = 0.0
+        pitch = math.copysign(math.pi / 2.0, sinp)
+        yaw = math.atan2(-(2.0 * (qx * qy - qz * qw)), 1.0 - 2.0 * (qx * qx + qz * qz))
+    else:
+        roll = math.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+        pitch = math.asin(sinp)
+        yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    return math.degrees(roll), math.degrees(pitch), math.degrees(yaw)
 
 
 @dataclass
@@ -64,8 +105,7 @@ class TelemetrySnapshot:
     wind_down_m_s: float | None = None
 
     # MAVSDK 时间戳（系统启动后的微秒数），仅在可用时填充
-    attitude_timestamp_us: int | None = None
-    #: 四元数自身的源时标，不能用另一条 Euler 流的时标代替。
+    #: 姿态四元数源时标（统一姿态时标）。
     quaternion_timestamp_us: int | None = None
     quaternion_received_at: float | None = None
     #: LOCAL_POSITION_NED 的飞控启动时标。
@@ -81,6 +121,11 @@ class TelemetrySnapshot:
     in_air: bool | None = None
     #: 本地接收位置/速度合流消息的墙钟时刻；不代表飞控采样时间。
     position_velocity_received_at: float | None = None
+    #: MAVSDK ``TIMESYNC`` 链路时间同步诊断（未启用或尚未完成同步时为空）
+    timesync_synced: bool | None = None
+    timesync_offset_ns: int | None = None
+    timesync_rtt_ns: int | None = None
+    timesync_received_at: float | None = None
 
     def update_global_position(self, position: Any) -> None:
         """从 MAVSDK ``Telemetry.Position`` 对象复制字段。"""
@@ -110,13 +155,6 @@ class TelemetrySnapshot:
         self.vx_m_s = float(velocity_ned.north_m_s)
         self.vy_m_s = float(velocity_ned.east_m_s)
         self.vz_m_s = float(velocity_ned.down_m_s)
-
-    def update_attitude_euler(self, euler: Any) -> None:
-        """从 MAVSDK ``EulerAngle`` 对象复制字段。"""
-        self.roll_deg = float(euler.roll_deg)
-        self.pitch_deg = float(euler.pitch_deg)
-        self.yaw_deg = float(euler.yaw_deg)
-        self.attitude_timestamp_us = int(euler.timestamp_us)
 
     def update_wind(self, wind: Any) -> None:
         """从 MAVSDK ``Wind`` 对象复制风估计字段。
@@ -151,14 +189,16 @@ class TelemetrySnapshot:
         self.mission_total = int(total)
 
     def update_flight_mode(self, mode: Any) -> None:
-        """飞行模式（MAVSDK ``FlightMode`` 枚举）→ 字符串名字。
+        """将飞行模式（MAVSDK ``FlightMode`` 枚举或名称）规范化为字符串名称。
 
-        ⚠ ``start_mission()`` 回成功不等于进了任务模式：飞控可能拒绝模式切换而
-        只发 ACK（实测：``mission.start_mission()`` 不抛异常，模式却停在 ``HOLD``，
-        导航器随后打印 ``No valid mission available, loitering``）。状态机靠这个字段
-        做"真的进了 MISSION"的正向确认（见 :meth:`MissionRunner._tick_recon`）。
+        ``start_mission()`` 返回成功并不保证飞控进入任务模式；状态机依赖本字段
+        对 ``"MISSION"`` 等飞行模式做正向确认（见 :meth:`MissionRunner._tick_recon`）。
         """
-        self.flight_mode = str(mode).split(".")[-1]
+        name = getattr(mode, "name", None)
+        if isinstance(name, str) and name:
+            self.flight_mode = name
+        else:
+            self.flight_mode = str(mode).split(".")[-1]
 
     def update_in_air(self, in_air: Any) -> None:
         """是否在空中（可选流）。
@@ -168,14 +208,34 @@ class TelemetrySnapshot:
         """
         self.in_air = bool(in_air)
 
+    def update_timesync_status(self, status: Any) -> None:
+        """从 MAVSDK ``TimesyncStatus`` 对象复制链路时间同步诊断字段。"""
+        self.timesync_synced = bool(status.synced)
+        self.timesync_offset_ns = int(status.offset_ns)
+        self.timesync_rtt_ns = int(status.rtt_ns)
+
     def update_attitude_quaternion(self, quaternion: Any) -> None:
-        """从 MAVSDK ``Quaternion`` 对象复制字段。"""
-        self.quaternion_w = float(quaternion.w)
-        self.quaternion_x = float(quaternion.x)
-        self.quaternion_y = float(quaternion.y)
-        self.quaternion_z = float(quaternion.z)
+        """从 MAVSDK ``Quaternion`` 校验并单位化四元数，同步派生欧拉角。
+
+        收到非有限或模长过小的四元数时抛出 ``ValueError``，不修改已有快照字段。
+        """
+        qw, qx, qy, qz = _normalize_quaternion(
+            quaternion.w,
+            quaternion.x,
+            quaternion.y,
+            quaternion.z,
+        )
+        roll_deg, pitch_deg, yaw_deg = quaternion_to_euler_deg(qw, qx, qy, qz)
         stamp = getattr(quaternion, "timestamp_us", None)
-        self.quaternion_timestamp_us = None if stamp is None else int(stamp)
+        timestamp_us = None if stamp is None else int(stamp)
+        self.quaternion_w = qw
+        self.quaternion_x = qx
+        self.quaternion_y = qy
+        self.quaternion_z = qz
+        self.roll_deg = roll_deg
+        self.pitch_deg = pitch_deg
+        self.yaw_deg = yaw_deg
+        self.quaternion_timestamp_us = timestamp_us
 
     def is_valid(self) -> bool:
         """当至少存在一个位置/速度/姿态值时返回 True。"""

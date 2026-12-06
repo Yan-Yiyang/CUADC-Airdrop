@@ -1242,6 +1242,123 @@ def test_replay_config_snapshot_restores_sections_and_cli_overrides(workdir: Pat
         load_config_snapshot(flight_dir)
 
 
+def test_replay_config_snapshot_restores_telemetry_forward_addresses_and_timesync(
+    workdir: Path,
+) -> None:
+    """配置快照应严格往返还原非空 ``forward_addresses`` 与 ``enable_timesync``。"""
+    from airdrop.record.replay import load_config_snapshot
+
+    flight_dir = workdir / "telemetry_snapshot"
+    flight_dir.mkdir()
+    recorded = Config().replace(
+        telemetry=replace(
+            Config().telemetry,
+            forward_addresses=("udpout://127.0.0.1:14550", "udpout://127.0.0.1:14551"),
+            enable_timesync=False,
+        )
+    )
+    (flight_dir / "config_snapshot.json").write_text(json.dumps(asdict(recorded)), encoding="utf-8")
+    restored = load_config_snapshot(flight_dir)
+    assert restored == recorded
+    assert type(restored.telemetry.forward_addresses) is tuple
+    assert restored.telemetry.forward_addresses == (
+        "udpout://127.0.0.1:14550",
+        "udpout://127.0.0.1:14551",
+    )
+    assert restored.telemetry.enable_timesync is False
+
+    bad_type = asdict(recorded)
+    bad_type["telemetry"]["forward_addresses"] = "udpout://127.0.0.1:14550"
+    (flight_dir / "config_snapshot.json").write_text(json.dumps(bad_type), encoding="utf-8")
+    with pytest.raises(ValueError, match="forward_addresses"):
+        load_config_snapshot(flight_dir)
+
+    bad_elem = asdict(recorded)
+    bad_elem["telemetry"]["forward_addresses"] = [14550]
+    (flight_dir / "config_snapshot.json").write_text(json.dumps(bad_elem), encoding="utf-8")
+    with pytest.raises(ValueError, match="forward_addresses"):
+        load_config_snapshot(flight_dir)
+
+    bad_timesync = asdict(recorded)
+    bad_timesync["telemetry"]["enable_timesync"] = 1
+    (flight_dir / "config_snapshot.json").write_text(json.dumps(bad_timesync), encoding="utf-8")
+    with pytest.raises(ValueError, match="enable_timesync"):
+        load_config_snapshot(flight_dir)
+
+
+def test_aligned_snapshot_round_trips_timesync_fields() -> None:
+    """含 ``timesync_*`` 字段的插值快照经 JSON 落盘后应通过 ``_aligned_snapshot`` 严格类型校验。"""
+    from airdrop.record.replay import _aligned_snapshot
+
+    broker = TelemetryBroker(history_maxlen=32, history_interval=0.0)
+    broker.publish(
+        TelemetrySnapshot(
+            timestamp=1000.0,
+            north_m=1.0,
+            east_m=2.0,
+            down_m=-20.0,
+            timesync_synced=True,
+            timesync_offset_ns=123_456_789,
+            timesync_rtt_ns=450_000,
+            timesync_received_at=1000.0,
+        )
+    )
+    broker.publish(
+        TelemetrySnapshot(
+            timestamp=1001.0,
+            north_m=3.0,
+            east_m=6.0,
+            down_m=-20.0,
+            timesync_synced=False,
+            timesync_offset_ns=223_456_789,
+            timesync_rtt_ns=850_000,
+            timesync_received_at=1001.0,
+        )
+    )
+    interpolated = broker.get_snapshot_at(1000.5, mode="interpolate")
+    assert interpolated is not None
+
+    payload = json.loads(json.dumps(interpolated.as_dict()))
+    record = FrameRecord(
+        index=1,
+        filename="000001.jpg",
+        capture_timestamp=1000.5,
+        received_timestamp=1000.7,
+        lag=0.2,
+        storage="ts",
+        segment=1,
+        telemetry_aligned=True,
+        aligned_telemetry=payload,
+    )
+    restored = _aligned_snapshot(record)
+    assert restored is not None
+    assert restored.north_m == pytest.approx(2.0)
+    assert restored.timesync_synced is True
+    assert type(restored.timesync_offset_ns) is int
+    assert restored.timesync_offset_ns == 123_456_789
+    assert type(restored.timesync_rtt_ns) is int
+    assert restored.timesync_rtt_ns == 450_000
+    assert restored.timesync_received_at == pytest.approx(1000.0)
+
+    # 四个 timesync 字段全为 None 时也应正常通过校验。
+    empty_payload = json.loads(json.dumps(TelemetrySnapshot(timestamp=1000.5).as_dict()))
+    empty_restored = _aligned_snapshot(replace(record, aligned_telemetry=empty_payload))
+    assert empty_restored is not None
+    assert empty_restored.timesync_synced is None
+    assert empty_restored.timesync_offset_ns is None
+    assert empty_restored.timesync_rtt_ns is None
+    assert empty_restored.timesync_received_at is None
+
+    # 非法类型（例如被错误插值成浮点数的纳秒值或整型布尔值）必须被拒绝。
+    bad_offset = dict(payload, timesync_offset_ns=123.5)
+    with pytest.raises(FrameIndexError, match="timesync_offset_ns"):
+        _aligned_snapshot(replace(record, aligned_telemetry=bad_offset))
+
+    bad_synced = dict(payload, timesync_synced=1)
+    with pytest.raises(FrameIndexError, match="timesync_synced"):
+        _aligned_snapshot(replace(record, aligned_telemetry=bad_synced))
+
+
 def test_replay_stats_snapshot_is_a_copy(workdir: Path) -> None:
     flight_dir, *_ = _write_flight(workdir, frames=2)
     source = ReplayVideoSource(flight_dir, speed=0.0)

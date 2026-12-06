@@ -28,6 +28,6 @@
 
 实飞识别装配在创建视频源和记录器之前，将该文件的 `telemetry_lag` 写入本次 `VideoConfig`，并校验上述参照；参照未知的文件要求重新标定。无延迟估计时保留显式视频配置。SITL 使用本次 manifest/`--lag`，回放使用录制帧的原时间轴，不被新相机文件覆盖。
 
-专用 `mission --calibration-capture` profile 将记录器设为逐更新记录，并将四元数请求提高到至少 100 Hz、保持欧拉角 30 Hz；位置请求频率保持配置值。PX4 会按链路预算用 `rate_mult` 降低实际频率；这些请求不会修改飞控链路参数。报告应核对实际四元数源样本数量、频率和间隔。源时间戳由 `time_boot_ms * 1000` 得到，精度为 1 ms 的发布时标，不代表传感器曝光或采样的精确时刻。
+专用 `mission --calibration-capture` profile 将记录器设为逐更新记录，并将四元数姿态流请求提高到至少 100 Hz（不再请求独立欧拉角流，欧拉角由归一化四元数统一派生）；位置请求频率保持配置值。PX4 会按链路预算用 `rate_mult` 降低实际频率；这些请求不会修改飞控链路参数。报告应核对实际四元数源样本数量、频率和间隔。源时间戳由 `time_boot_ms * 1000` 得到，精度为 1 ms 的发布时标，不代表传感器曝光或采样的精确时刻。
 
-全量记录的完整性只覆盖本进程已接纳的回调；帧入库前编码或复制失败也会计入 `recorder_stopped.frame_encode_errors`，非零时拒绝完整采集。操作时还要检查 `mavsdk_server` 是否报告 `User callback queue overflown`。`quaternion_received_at` 是 Python 收到更新时打戳，包含 SDK/gRPC 排队。高频采集的延迟估计不能保证在正式任务负载与速率下原样成立；须以正式任务速率及视频、显示和识别负载独立复验，并报告请求/实际频率与接收抖动。飞行中的弹道识别只需可靠记录投放事件附近的状态，不应因此提高全航次遥测记录频率。
+全量记录的完整性只覆盖本进程已接纳的回调；帧入库前编码或复制失败也会计入 `recorder_stopped.frame_encode_errors`，非零时拒绝完整采集。MAVSDK 4.x 原生回调通过 `mavsdk.log_subscribe` 自动监测内部回调队列溢出，捕获到 `User callback queue overflown` 告警时递增 `MavsdkThread.callback_overflow_count` 并将 `mavsdk_callback_overflow` 事件自动落盘至 `events.jsonl`；标定验收须确认该事件未出现且溢出计数为 0。`quaternion_received_at` 在进程内原生回调直写 `TelemetryBroker` 时打戳，仍包含传输链路往返与本地回调调度延迟；启用 `TelemetryConfig.enable_timesync` 后，可结合 `telemetry.jsonl` 与 `events.jsonl` 记录的 `timesync_synced`、`timesync_rtt_ns` 与 `timesync_offset_ns` 互核链路往返时延、抖动与飞控-主机时钟偏移，剔除高 RTT 或拥塞片段。高频采集的延迟估计不能保证在正式任务负载与速率下原样成立，更换遥测传输链路后亦不可直接沿用旧 `telemetry_lag`；须以正式任务速率及视频、显示和识别负载独立复验，并报告请求/实际频率与接收抖动。飞行中的弹道识别只需可靠记录投放事件附近的状态，不应因此提高全航次遥测记录频率。

@@ -65,18 +65,40 @@ RECON_UPLOAD_MODES = frozenset({"operator", "auto"})
 
 
 # ---------------------------------------------------------------- 遥测与控制
+def _validate_mavsdk_address(address: object, field_name: str) -> str:
+    """校验 MAVSDK 连接或转发地址为非空、无首尾空白且含方案分隔符的字符串。"""
+    if (
+        not isinstance(address, str)
+        or not address
+        or address != address.strip()
+        or "://" not in address
+        or address.startswith("://")
+    ):
+        raise ValueError(
+            f"{field_name} 必须为非空、无首尾空白且包含 '://' 的地址字符串: {address!r}"
+        )
+    return address
+
+
 @dataclass(frozen=True, slots=True)
 class TelemetryConfig:
-    """MAVSDK 连接、遥测订阅速率与历史缓冲。
+    """MAVSDK 连接、转发、时间同步、遥测订阅速率与历史缓冲。
 
     速率字段是**请求给飞控的上发频率**。它们直接决定帧-遥测内插的上限精度：
     固定翼 15~20 m/s 平飞时，位置流 1Hz 的内插误差是米级，10Hz 降到分米级；
     姿态流变化更快，20m 高度下 1° 姿态误差 ≈0.35m 地面误差，所以要求 ≥30Hz。
+    姿态统一订阅单四元数流（``quaternion_rate_hz``），欧拉角由归一化四元数派生。
     速率由 :class:`~airdrop.telemetry.MavsdkThread` 在连接就绪后经 ``set_rate_*``
     统一下发（见其 ``_apply_telemetry_rates``）；单条速率失败只记日志，不中断连接。
+
+    ``forward_addresses`` 预留 MAVSDK 内置 MAVLink 转发目标列表；非空时对主连接与
+    全部转发地址均启用转发模式。``enable_timesync`` 控制建连后是否启用
+    MAVSDK ``TIMESYNC`` 链路时延与时钟偏移诊断。
     """
 
     system_address: str = "udpin://0.0.0.0:14540"
+    forward_addresses: tuple[str, ...] = ()
+    enable_timesync: bool = True
     connect_timeout: float = 30.0
     wait_for_health: bool = False
     health_timeout: float = 30.0
@@ -85,10 +107,9 @@ class TelemetryConfig:
     reconnect: bool = True
     reconnect_delay: float = 5.0
 
-    # 遥测订阅速率（Hz）
+    # 遥测订阅速率（Hz）；姿态仅请求四元数流，欧拉角由四元数统一派生
     position_rate_hz: float = 10.0
     position_velocity_ned_rate_hz: float = 10.0
-    attitude_rate_hz: float = 30.0
     quaternion_rate_hz: float = 30.0
     # 正式路径按字段源时标对齐；False 仅用于复现旧接收时刻混合的缺陷。
     source_time_alignment: bool = True
@@ -597,15 +618,7 @@ class Config:
             )
         self._validated_ballistics()
         self._validated_perception_backends()
-        for name in (
-            "position_rate_hz",
-            "position_velocity_ned_rate_hz",
-            "attitude_rate_hz",
-            "quaternion_rate_hz",
-        ):
-            value = getattr(self.telemetry, name)
-            if value is not None and (not math.isfinite(value) or value < 0):
-                raise ValueError(f"telemetry.{name} 必须为有限非负数: {value}")
+        self._validated_telemetry()
         if not math.isfinite(self.record.telemetry_hz) or self.record.telemetry_hz < 0:
             raise ValueError(f"record.telemetry_hz 必须为有限非负数: {self.record.telemetry_hz}")
         if self.perception.ocr_workers < 1:
@@ -705,6 +718,36 @@ class Config:
         self.video.validated()
         self.qgc_video.validated()
         return self
+
+    def _validated_telemetry(self) -> None:
+        """校验遥测连接地址、转发地址、时间同步开关与订阅速率。"""
+        t = self.telemetry
+        system_address = _validate_mavsdk_address(t.system_address, "telemetry.system_address")
+        if type(t.forward_addresses) is not tuple:
+            raise ValueError(
+                f"telemetry.forward_addresses 必须为 tuple[str, ...]: {t.forward_addresses!r}"
+            )
+        seen: set[str] = {system_address}
+        for index, address in enumerate(t.forward_addresses):
+            validated = _validate_mavsdk_address(address, f"telemetry.forward_addresses[{index}]")
+            if validated == system_address:
+                raise ValueError(
+                    f"telemetry.forward_addresses[{index}] 不能与 telemetry.system_address 重复: "
+                    f"{validated!r}"
+                )
+            if validated in seen:
+                raise ValueError(f"telemetry.forward_addresses 存在重复地址: {validated!r}")
+            seen.add(validated)
+        if type(t.enable_timesync) is not bool:
+            raise ValueError(f"telemetry.enable_timesync 必须为布尔值: {t.enable_timesync!r}")
+        for name in (
+            "position_rate_hz",
+            "position_velocity_ned_rate_hz",
+            "quaternion_rate_hz",
+        ):
+            value = getattr(t, name)
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError(f"telemetry.{name} 必须为有限非负数: {value}")
 
     def _validated_ballistics(self) -> None:
         """弹道参数的取值域检查（单独一个方法，好让 ``validated`` 保持扁平）。

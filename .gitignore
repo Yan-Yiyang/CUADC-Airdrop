@@ -55,7 +55,7 @@ models/trt/
 docs/api_reference.md
 
 # 第三方参考源码和归档
-PX4-Autopilot-1.17.0/
+PX4-Autopilot/
 qgroundcontrol-master/
 px4.tar.gz
 qgc.tar.gz

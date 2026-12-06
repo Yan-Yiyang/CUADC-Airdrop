@@ -153,7 +153,6 @@ def build_live_components(options: RunOptions, config: Config) -> LiveComponents
         history_maxlen=config.telemetry.history_maxlen,
         source_time_alignment=config.telemetry.source_time_alignment,
     )
-    thread = MavsdkThread.from_config(config.telemetry, broker=broker)
     recorder = FlightRecorder(config) if options.record else None
     display_runtime = None
     runner: MissionRunner | None = None
@@ -173,13 +172,17 @@ def build_live_components(options: RunOptions, config: Config) -> LiveComponents
                     writer.begin_after(latest_source_index)
             elif kind == "state" and str(data.get("to_state")) in {"ABORT", "DONE"}:
                 writer.seal()
-        if recorder is not None:
+        if recorder is not None and getattr(recorder, "is_running", True):
             try:
                 recorder.events.emit(kind, **data)
+            except RuntimeError:
+                LOGGER.debug("记录器未处于运行状态，忽略事件：%s", kind)
             except Exception:
                 LOGGER.exception("飞行事件写入失败：%s", kind)
         if display_runtime is not None:
             display_runtime.on_event(kind, data)
+
+    thread = MavsdkThread.from_config(config.telemetry, broker=broker, on_event=on_event)
 
     def append_drop(item: DropRecord) -> None:
         if recorder is not None:

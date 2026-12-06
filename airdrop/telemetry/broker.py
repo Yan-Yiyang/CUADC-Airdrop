@@ -1,6 +1,6 @@
 """线程安全的进程内遥测代理。
 
-官方示例中每条遥测流都是独立的 ``async for``；本代理把这些分散的更新
+MAVSDK 的每条遥测流通过各自回调独立推送；本代理把这些分散的更新
 合并成一份"最新快照"，作为同进程内飞机状态的唯一数据源。其他线程可以：
 
 * 通过 :meth:`TelemetryBroker.get_snapshot` 读取最新快照的副本；
@@ -23,7 +23,7 @@ from dataclasses import fields
 from typing import Any
 
 from ._source_history import SourceHistory
-from .models import TelemetrySnapshot
+from .models import TelemetrySnapshot, quaternion_to_euler_deg
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,15 +32,22 @@ SnapshotCallback = Callable[[TelemetrySnapshot], None]
 # get_snapshot_at 支持的查询模式
 SUPPORTED_QUERY_MODES = frozenset({"interpolate", "nearest"})
 
-# 时间估计时不参与数值内插的时间类字段
+# 无效四元数告警限频间隔（秒）
+_INVALID_QUATERNION_WARN_INTERVAL_S = 5.0
+_QUATERNION_MIN_NORM = 1e-12
+
+# 时间估计时不参与数值内插的时间类与诊断字段
 _SKIP_INTERP_FIELDS = {
     "timestamp",
-    "attitude_timestamp_us",
     "position_velocity_received_at",
     "position_timestamp_us",
     "quaternion_timestamp_us",
     "quaternion_received_at",
     "alignment_source_timestamp_us",
+    "timesync_synced",
+    "timesync_offset_ns",
+    "timesync_rtt_ns",
+    "timesync_received_at",
 }
 
 # 离散量字段：不是连续量，内插出来的是无意义的小数。**必须显式排除**——
@@ -49,7 +56,15 @@ _SKIP_INTERP_FIELDS = {
 #   mission_current: 2 → 4 会内插出 3.0 ⇒ int(3.0) 让任务完成判定提前一格
 # 取 copy_from 那一端的原值（内插取 left、外推取 right），语义与"只有一端有值"一致。
 _DISCRETE_FIELDS = frozenset(
-    {"in_air", "mission_current", "mission_total", "position_velocity_received_at"}
+    {
+        "in_air",
+        "mission_current",
+        "mission_total",
+        "position_velocity_received_at",
+        "timesync_synced",
+        "timesync_offset_ns",
+        "timesync_rtt_ns",
+    }
 )
 
 # 欧拉角字段：混合时必须走"最短弧"，否则 179° → -179° 会错误地经过 0°
@@ -85,15 +100,21 @@ def _slerp_fields(
     right: TelemetrySnapshot,
     ratio: float,
 ) -> tuple[float, float, float, float] | None:
-    """对两条快照的四元数做球面插值（slerp）；任一端缺失时返回 None。
+    """对两条快照的四元数做球面插值（slerp）；任一端缺失或无效时返回 None。
 
     自动处理符号翻转（q 与 -q 表示同一姿态）；``ratio`` 超出 [0, 1]
     时沿同一圆弧外推。
     """
-    q0 = [getattr(left, name) for name in _QUATERNION_FIELDS]
-    q1 = [getattr(right, name) for name in _QUATERNION_FIELDS]
-    if any(value is None for value in q0 + q1):
+    raw0 = [getattr(left, name) for name in _QUATERNION_FIELDS]
+    raw1 = [getattr(right, name) for name in _QUATERNION_FIELDS]
+    if any(value is None or not math.isfinite(value) for value in raw0 + raw1):
         return None
+    norm0 = math.hypot(*raw0)
+    norm1 = math.hypot(*raw1)
+    if norm0 < _QUATERNION_MIN_NORM or norm1 < _QUATERNION_MIN_NORM:
+        return None
+    q0 = [value / norm0 for value in raw0]
+    q1 = [value / norm1 for value in raw1]
 
     dot = sum(a * b for a, b in zip(q0, q1, strict=True))
     if dot < 0.0:  # 取反其中一端，保证走最短路径
@@ -102,14 +123,22 @@ def _slerp_fields(
 
     if dot > 0.9995:  # 夹角极小：线性混合后重新归一化即可
         blended = [a + (b - a) * ratio for a, b in zip(q0, q1, strict=True)]
-        norm = math.sqrt(sum(value * value for value in blended))
-        return tuple(value / norm for value in blended)
+        norm = math.hypot(*blended)
+        if norm < _QUATERNION_MIN_NORM:
+            return None
+        return (
+            blended[0] / norm,
+            blended[1] / norm,
+            blended[2] / norm,
+            blended[3] / norm,
+        )
 
     theta = math.acos(min(1.0, dot))
     sin_theta = math.sin(theta)
     scale0 = math.sin((1.0 - ratio) * theta) / sin_theta
     scale1 = math.sin(ratio * theta) / sin_theta
-    return tuple(scale0 * a + scale1 * b for a, b in zip(q0, q1, strict=True))
+    result = [scale0 * a + scale1 * b for a, b in zip(q0, q1, strict=True)]
+    return result[0], result[1], result[2], result[3]
 
 
 class TelemetryBroker:
@@ -148,6 +177,8 @@ class TelemetryBroker:
         self._subscribers: list[SnapshotCallback] = []
         self.source_time_alignment = source_time_alignment
         self._source_history = SourceHistory(history_maxlen)
+        self._invalid_quaternion_count = 0
+        self._last_invalid_quaternion_warn_mono = float("-inf")
 
     # ------------------------------------------------------------------
     # 读取接口
@@ -309,6 +340,8 @@ class TelemetryBroker:
             self._source_history.clear()
             self._last_history_timestamp = 0.0
             self._last_history_mono = 0.0
+            self._invalid_quaternion_count = 0
+            self._last_invalid_quaternion_warn_mono = float("-inf")
             self._condition.notify_all()
 
     def update_global_position(self, position: Any) -> TelemetrySnapshot:
@@ -337,15 +370,28 @@ class TelemetryBroker:
             position_velocity_received=True,
         )
 
-    def update_attitude_euler(self, euler: Any) -> TelemetrySnapshot:
-        """发布一个 MAVSDK 欧拉角姿态更新。"""
-        return self._update(lambda s: s.update_attitude_euler(euler))
-
     def update_attitude_quaternion(self, quaternion: Any) -> TelemetrySnapshot:
-        """发布一个 MAVSDK 四元数姿态更新。"""
-        return self._update(
-            lambda s: s.update_attitude_quaternion(quaternion), quaternion_received=True
-        )
+        """发布一个 MAVSDK 四元数姿态更新；无效样本记录限频告警并保留当前快照。"""
+        try:
+            return self._update(
+                lambda s: s.update_attitude_quaternion(quaternion),
+                quaternion_received=True,
+            )
+        except ValueError as exc:
+            with self._lock:
+                self._invalid_quaternion_count += 1
+                count = self._invalid_quaternion_count
+                now = time.monotonic()
+                should_warn = (
+                    now - self._last_invalid_quaternion_warn_mono
+                    >= _INVALID_QUATERNION_WARN_INTERVAL_S
+                )
+                if should_warn:
+                    self._last_invalid_quaternion_warn_mono = now
+                snapshot = copy.copy(self._latest)
+            if should_warn:
+                LOGGER.warning("丢弃无效四元数姿态样本（累计 %d 次）：%s", count, exc)
+            return snapshot
 
     def update_wind(self, wind: Any) -> TelemetrySnapshot:
         """发布一个 MAVSDK 风估计更新（可选流；没有它时投放判据按零风降级）。"""
@@ -370,6 +416,13 @@ class TelemetryBroker:
     def update_in_air(self, in_air: Any) -> TelemetrySnapshot:
         """发布一次"是否在空中"更新（可选流；状态机的等起飞门用它）。"""
         return self._update(lambda s: s.update_in_air(in_air))
+
+    def update_timesync_status(self, status: Any) -> TelemetrySnapshot:
+        """发布一次 MAVSDK ``TIMESYNC`` 时间同步诊断更新（可选流）。"""
+        return self._update(
+            lambda s: s.update_timesync_status(status),
+            timesync_received=True,
+        )
 
     def publish(self, snapshot: TelemetrySnapshot) -> TelemetrySnapshot:
         """直接发布一条**完整快照**（保留它自己的 ``timestamp``、不做节流）。
@@ -427,6 +480,7 @@ class TelemetryBroker:
         *,
         position_velocity_received: bool = False,
         quaternion_received: bool = False,
+        timesync_received: bool = False,
     ) -> TelemetrySnapshot:
         with self._condition:
             previous_timestamp = self._latest.timestamp
@@ -437,6 +491,8 @@ class TelemetryBroker:
                 snapshot.position_velocity_received_at = snapshot.timestamp
             if quaternion_received:
                 snapshot.quaternion_received_at = snapshot.timestamp
+            if timesync_received:
+                snapshot.timesync_received_at = snapshot.timestamp
             self._latest = snapshot
             # 墙钟回退 ⇒ 历史不再是升序，而内插的正确性完全建立在升序上
             # （_evaluate_snapshot_locked 用 history[0]/history[-1] 当最小/最大）。
@@ -457,6 +513,8 @@ class TelemetryBroker:
                     snapshot.position_velocity_received_at = None
                 if not quaternion_received:
                     snapshot.quaternion_received_at = None
+                if not timesync_received:
+                    snapshot.timesync_received_at = None
             self._source_history.add(snapshot)
             # 历史按固定采样率写入：各条高频遥测流在此合并成均匀序列。
             # 节流用单调钟，墙钟只负责打时间戳。
@@ -575,4 +633,9 @@ class TelemetryBroker:
                 result.quaternion_y,
                 result.quaternion_z,
             ) = quaternion
+            (
+                result.roll_deg,
+                result.pitch_deg,
+                result.yaw_deg,
+            ) = quaternion_to_euler_deg(*quaternion)
         return result

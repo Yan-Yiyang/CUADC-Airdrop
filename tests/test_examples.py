@@ -66,7 +66,6 @@ def test_prepare_config_calibration_capture_profile() -> None:
             position_rate_hz=20.0,
             position_velocity_ned_rate_hz=60.0,
             quaternion_rate_hz=120.0,
-            attitude_rate_hz=30.0,
             source_time_alignment=False,
         ),
     )
@@ -75,7 +74,6 @@ def test_prepare_config_calibration_capture_profile() -> None:
     assert prepared.telemetry.position_rate_hz == 20.0
     assert prepared.telemetry.position_velocity_ned_rate_hz == 60.0
     assert prepared.telemetry.quaternion_rate_hz == 120.0
-    assert prepared.telemetry.attitude_rate_hz == 30.0
     assert prepared.telemetry.source_time_alignment
     assert prepared.record.telemetry_hz == 0.0
     assert prepared.record.video
@@ -90,7 +88,6 @@ def test_prepare_config_calibration_capture_profile() -> None:
         == Config().telemetry.position_velocity_ned_rate_hz
     )
     assert defaults.telemetry.quaternion_rate_hz == 100.0
-    assert defaults.telemetry.attitude_rate_hz == 30.0
 
 
 @pytest.mark.parametrize(

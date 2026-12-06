@@ -2507,7 +2507,6 @@ def test_detection_as_dict_includes_telemetry() -> None:
             east_m=2.0,
             down_m=-20.0,
             yaw_deg=90.0,
-            attitude_timestamp_us=100,
             quaternion_timestamp_us=200,
             position_timestamp_us=150,
             alignment_source_timestamp_us=175,
@@ -2525,8 +2524,8 @@ def test_detection_as_dict_includes_telemetry() -> None:
     assert payload["box"]["x1"] == 5
     assert payload["telemetry"]["north_m"] == 1.0
     assert payload["telemetry"]["yaw_deg"] == 90.0
-    # 保留独立时标供复算，但仍不复制任务进度等无关状态。
-    assert payload["telemetry"]["attitude_timestamp_us"] == 100
+    # 保留统一姿态与位置源时标供复算，但不输出已移除字段或无关任务进度。
+    assert "attitude_timestamp_us" not in payload["telemetry"]
     assert payload["telemetry"]["quaternion_timestamp_us"] == 200
     assert payload["telemetry"]["position_timestamp_us"] == 150
     assert payload["telemetry"]["alignment_source_timestamp_us"] == 175

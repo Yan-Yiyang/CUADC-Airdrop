@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from airdrop import (
@@ -54,6 +56,8 @@ def test_default_config_is_valid() -> None:
     assert cfg.drop.post_cross_radius_m == 5.0
     assert cfg.overfly.altitude_m == 20.0
     assert cfg.video.telemetry_lag > 0
+    assert cfg.telemetry.forward_addresses == ()
+    assert cfg.telemetry.enable_timesync is True
 
 
 def test_mission_config_defaults_match_plan() -> None:
@@ -101,6 +105,48 @@ def test_mission_config_defaults_match_plan() -> None:
         ({"drop": DropConfig(fallback_after_m=float("nan"))}, "fallback_after_m"),
         ({"drop": DropConfig(post_cross_radius_m=0.0)}, "post_cross_radius_m"),
         ({"drop": DropConfig(post_cross_radius_m=float("nan"))}, "post_cross_radius_m"),
+        ({"telemetry": TelemetryConfig(system_address="")}, "system_address"),
+        ({"telemetry": TelemetryConfig(system_address="   ")}, "system_address"),
+        ({"telemetry": TelemetryConfig(system_address=" udpin://0.0.0.0:14540")}, "system_address"),
+        ({"telemetry": TelemetryConfig(system_address="udpin://0.0.0.0:14540 ")}, "system_address"),
+        ({"telemetry": TelemetryConfig(system_address="127.0.0.1:14540")}, "system_address"),
+        ({"telemetry": TelemetryConfig(system_address=cast(Any, 14540))}, "system_address"),
+        ({"telemetry": TelemetryConfig(forward_addresses=("",))}, "forward_addresses"),
+        (
+            {"telemetry": TelemetryConfig(forward_addresses=(" udpout://127.0.0.1:14550",))},
+            "forward_addresses",
+        ),
+        (
+            {"telemetry": TelemetryConfig(forward_addresses=("127.0.0.1:14550",))},
+            "forward_addresses",
+        ),
+        (
+            {
+                "telemetry": TelemetryConfig(
+                    forward_addresses=("udpout://127.0.0.1:14550", "udpout://127.0.0.1:14550")
+                )
+            },
+            "forward_addresses",
+        ),
+        (
+            {
+                "telemetry": TelemetryConfig(
+                    system_address="udpin://0.0.0.0:14540",
+                    forward_addresses=("udpin://0.0.0.0:14540",),
+                )
+            },
+            "forward_addresses",
+        ),
+        (
+            {
+                "telemetry": TelemetryConfig(
+                    forward_addresses=cast(Any, ["udpout://127.0.0.1:14550"])
+                )
+            },
+            "forward_addresses",
+        ),
+        ({"telemetry": TelemetryConfig(enable_timesync=cast(Any, 1))}, "enable_timesync"),
+        ({"telemetry": TelemetryConfig(enable_timesync=cast(Any, "true"))}, "enable_timesync"),
     ],
 )
 def test_invalid_values_rejected(changes: dict, message: str) -> None:
@@ -116,11 +162,31 @@ def test_invalid_video_config_rejected() -> None:
 
 
 def test_telemetry_config_defaults_match_requirement() -> None:
-    """速率下限是内插精度的前提（见 plan 4.x）：位置 ≥10Hz、姿态 ≥30Hz。"""
+    """速率下限是内插精度的前提（见 plan 4.x）：位置 ≥10Hz、姿态四元数 ≥30Hz。"""
     tel = TelemetryConfig()
     assert tel.position_velocity_ned_rate_hz >= 10.0
-    assert tel.attitude_rate_hz >= 30.0
+    assert tel.quaternion_rate_hz >= 30.0
+    assert not hasattr(tel, "attitude_rate_hz")
+    assert "attitude_rate_hz" not in TelemetryConfig.__dataclass_fields__
     assert tel.history_interval > 0.0
+    assert tel.forward_addresses == ()
+    assert tel.enable_timesync is True
+
+
+def test_telemetry_forwarding_and_timesync_valid_values_accepted() -> None:
+    """合法的转发地址元组与时间同步布尔开关应通过配置校验。"""
+    cfg = Config(
+        telemetry=TelemetryConfig(
+            system_address="udpin://0.0.0.0:14540",
+            forward_addresses=("udpout://127.0.0.1:14550", "udpout://127.0.0.1:14551"),
+            enable_timesync=False,
+        )
+    ).validated()
+    assert cfg.telemetry.forward_addresses == (
+        "udpout://127.0.0.1:14550",
+        "udpout://127.0.0.1:14551",
+    )
+    assert cfg.telemetry.enable_timesync is False
 
 
 def test_preflight_and_airborne_defaults_match_the_new_flow() -> None:

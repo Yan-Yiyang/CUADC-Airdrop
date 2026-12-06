@@ -22,6 +22,9 @@
 | 遥测 | `quaternion_w/x/y/z` | 机体 FRD → 局部 NED，顺序为 wxyz；缺失姿态不补零 |
 | 遥测 | `quaternion_timestamp_us`、`position_timestamp_us` | 各字段自己的飞控启动时标，微秒；用于字段间内插 |
 | 遥测 | `quaternion_received_at`、`position_velocity_received_at` | 字段原始接收时刻，秒；四元数接收时刻是在线与标定统一的参照 |
+| 遥测 | `timesync_synced` | 可选诊断字段（`bool \| None`），`TIMESYNC` 链路时钟是否已同步；可为空，不参与线性插值 |
+| 遥测 | `timesync_offset_ns`、`timesync_rtt_ns` | 可选诊断字段（`int \| None`），单位纳秒（ns），分别表示飞控与主机时钟偏移和链路往返时延；可为空，不参与线性插值，供链路质量评估与标定时间轴互核 |
+| 遥测 | `timesync_received_at` | 可选诊断字段（`float \| None`），单位秒（s），本地墙钟最近一次收到 `TIMESYNC` 状态的时刻；可为空，不参与线性插值 |
 
 遥测中的坏 JSON、非对象、缺时间戳及非有限测量行会告警并跳过；缺少日志文件明确失败。
 帧索引缺少 `received_timestamp` 会失败，不能悄悄改用推定拍摄时刻。坏图像连同它自己的时间记录

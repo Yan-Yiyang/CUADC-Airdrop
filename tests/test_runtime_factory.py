@@ -443,8 +443,8 @@ def test_mission_capture_writer_waits_for_airborne_and_seals_on_abort(
 
     class TelemetryInput:
         @classmethod
-        def from_config(cls, config, *, broker):
-            del config, broker
+        def from_config(cls, config, *, broker, on_event=None):
+            del config, broker, on_event
             return object()
 
     class Source:
@@ -589,8 +589,8 @@ def test_entry_runs_selected_stages_with_actual_runner_and_preflight(
 
     class TelemetryInput:
         @classmethod
-        def from_config(cls, config, *, broker):
-            del config
+        def from_config(cls, config, *, broker, on_event=None):
+            del config, on_event
             brokers.append(broker)
             return _FlightInput(broker, calls)
 

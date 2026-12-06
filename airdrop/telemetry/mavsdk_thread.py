@@ -1,33 +1,39 @@
-"""专用的 MAVSDK 工作线程。
+"""专用的 MAVSDK 原生同步/回调工作线程。
 
-MAVSDK 基于 asyncio/gRPC，官方文档推荐的写法是：``System()`` →
-``await drone.connect(system_address=...)`` → 等待 ``core.connection_state()``
-上线 → 为每条 ``telemetry`` 数据流创建一个 ``asyncio`` 任务并行采集。
+基于 MAVSDK 4.x 原生 C 绑定构建双线程模型，对外暴露同步且线程安全的 API：
 
-本模块把这套流程原样搬进专用后台线程的事件循环，对外只暴露同步、线程安全的
-API，避免 MAVSDK 的协程与应用中其他事件循环互相干扰。与官方示例唯一的差别：
-官方示例让采集任务永远运行；这里把任一遥测流的结束视为连接失效，交给监督
-循环按配置自动重连（结构化并发由 ``asyncio.TaskGroup`` 负责）。
+* ``mavsdk-cmd``：单线程命令队列，在 :meth:`MavsdkThread.start` 启动并在
+  :meth:`MavsdkThread.stop` 排空关闭，串行执行所有阻塞式控制与参数调用；
+* ``mavsdk-supervisor``：连接监督线程，在 :meth:`MavsdkThread.connect` 启动，
+  负责创建 :class:`mavsdk.Mavsdk` 实例、建立连接与可选 MAVLink 转发链路、
+  注册原生遥测/状态回调、运行 :class:`MissionSync` 与周期刷新 NED 原点，并在
+  断连或停止时按确定顺序退订回调、排空在途命令并销毁底层会话资源。
 """
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
-import contextlib
 import json
 import logging
+import queue
 import threading
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from mavsdk import System
-from mavsdk.action import ActionError
-from mavsdk.telemetry import GpsGlobalOrigin, TelemetryError
+from mavsdk import ComponentType, Configuration, ForwardingOption, Mavsdk, System
+from mavsdk.plugins.action import Action, ActionError
+from mavsdk.plugins.gripper import Gripper
+from mavsdk.plugins.mavlink_direct import MavlinkDirect
+from mavsdk.plugins.mission_raw import MissionRaw
+from mavsdk.plugins.param import Param
+from mavsdk.plugins.telemetry import GpsGlobalOrigin, Telemetry, TelemetryError
 
 from ._mission_sync import MissionSync
 from ._operations import OperationGate
+from ._sdk_logging import acquire_sdk_log_bridge
 from .broker import SUPPORTED_QUERY_MODES, TelemetryBroker
 from .models import Command, CommandResult, TelemetrySnapshot
 
@@ -36,53 +42,90 @@ if TYPE_CHECKING:  # 仅类型标注用，避免 telemetry → config 的运行�
 
 LOGGER = logging.getLogger(__name__)
 
-#: 释放 mavsdk_server 的等待上限（秒）。实测（2026-09）：没有飞控/SITL 时
-#: ``connect()`` 超时之后，这条释放路径会**永久阻塞**（gRPC poller 报
-#: ``Event loop is closed``，随后 ``System.__del__`` / ``_stop_mavsdk_server``
-#: 不再返回）。所以它放在守护线程里执行、只等这么久——宁可留一个后台线程收尾，
-#: 也不能拖死调用方（``stop()`` 被拖死会让"没起 SITL 就 skip"的探活永远回不来）。
+#: 会话退出时等待 MissionSync 停止及在途命令排空的上限（秒）。
 RELEASE_TIMEOUT_S = 5.0
+
+#: TIMESYNC 状态事件的最短周期上报间隔（秒）；``synced`` 状态变化时立即上报。
+TIMESYNC_EVENT_INTERVAL_S = 5.0
+
+type _CmdItem = tuple[Callable[[], Any], concurrent.futures.Future[Any]]
 
 
 def _error_code(exc: BaseException) -> str | None:
-    """从 MAVSDK 异常中提取错误码名称（如 ``COMMAND_DENIED``）。"""
-    result = getattr(exc, "_result", None)
-    code = getattr(result, "result", None)
+    """从 MAVSDK 异常中提取结果枚举名称（如 ``COMMAND_DENIED``）。"""
+    code = getattr(exc, "result", None)
     if code is None:
         return None
     return getattr(code, "name", None) or str(code)
 
 
-class MavsdkThread:
-    """在专用后台线程中运行一个 MAVSDK :class:`System`。
+def _should_report_overflow(count: int) -> bool:
+    """在 1/2/4/8/... 次或每 100 次触发限频上报。"""
+    return count > 0 and ((count & (count - 1)) == 0 or count % 100 == 0)
 
-    公开方法都是同步且线程安全的：它们把协程调度到 MAVSDK 事件循环上执行，
-    调用方以普通阻塞方式等待结果，任何 MAVSDK 协程都不会在调用方线程中被
-    await。
+
+@dataclass
+class DroneSession:
+    """单次 MAVSDK 连接会话及其全部插件实例（不含冗余 ``Mission`` 插件）。"""
+
+    mavsdk: Mavsdk
+    system: System
+    telemetry: Telemetry
+    action: Action
+    mission_raw: MissionRaw
+    gripper: Gripper
+    param: Param
+    mavlink_direct: MavlinkDirect
+
+    @classmethod
+    def from_system(cls, mavsdk: Mavsdk, system: System) -> DroneSession:
+        """由已发现的飞控 :class:`mavsdk.System` 装配完整会话插件。"""
+        return cls(
+            mavsdk=mavsdk,
+            system=system,
+            telemetry=Telemetry(system),
+            action=Action(system),
+            mission_raw=MissionRaw(system),
+            gripper=Gripper(system),
+            param=Param(system),
+            mavlink_direct=MavlinkDirect(system),
+        )
+
+
+class MavsdkThread:
+    """在专用后台线程中管理 MAVSDK 原生连接会话、遥测回调与串行命令队列。
 
     参数
     ----
     broker:
         遥测代理，缺省时自动创建。
     system_address:
-        MAVSDK 连接地址，推荐 ``udpin://0.0.0.0:14540``。
+        MAVSDK 主连接地址，默认 ``udpin://0.0.0.0:14540``。
+    forward_addresses:
+        可选 MAVLink 转发地址列表；非空时对主连接及所有转发地址启用
+        ``ForwardingOption.ON``。
+    enable_timesync:
+        连接后是否启用 ``TIMESYNC`` 并订阅时钟偏移与 RTT 诊断状态。
     connect_timeout:
-        ``System.connect()`` 与等待连接状态各自的超时。
+        等待首个飞控上线的超时时间（秒）。
     wait_for_health:
-        连接后是否等待 ``telemetry.health()`` 就绪。
+        连接后是否等待全局位置与返航点健康检查通过。
     health_timeout:
-        等待健康检查的超时。
+        等待健康检查通过的超时时间（秒）。
     require_health_for_actions:
-        是否在 ``arm`` / ``takeoff`` 前强制等待健康检查（默认关闭）。
+        是否在 ``arm`` / ``takeoff`` 前强制等待健康检查通过。
     origin_refresh_interval:
         NED 原点后台刷新周期（秒）。
     reconnect:
-        遥测流异常/结束时是否自动重连。
+        断连或会话异常结束时是否自动重连。
     reconnect_delay:
         重连前的等待时间（秒）。
+    on_event:
+        可选事件回调 ``(kind, data)``，用于上报 ``timesync`` 与
+        ``mavsdk_callback_overflow`` 诊断事件。
     """
 
-    #: 允许经 `submit_command` 下发的指令名（ClassVar：类级常量，不是每个实例一份）
+    #: 允许经 ``send_command`` 下发的指令名
     SUPPORTED_COMMANDS: ClassVar[set[str]] = {
         "arm",
         "arm_force",
@@ -100,11 +143,13 @@ class MavsdkThread:
         "get_gps_global_origin",
     }
 
-    def __init__(  # noqa: PLR0913 - 连接/速率/看门狗参数多，但都有默认值且按名传
+    def __init__(  # noqa: PLR0913 - 连接/转发/速率/诊断参数均带默认值且按名传入
         self,
         broker: TelemetryBroker | None = None,
         system_address: str = "udpin://0.0.0.0:14540",
         *,
+        forward_addresses: tuple[str, ...] = (),
+        enable_timesync: bool = True,
         connect_timeout: float = 30.0,
         wait_for_health: bool = False,
         health_timeout: float = 30.0,
@@ -114,9 +159,9 @@ class MavsdkThread:
         reconnect_delay: float = 5.0,
         position_rate_hz: float | None = None,
         position_velocity_ned_rate_hz: float | None = None,
-        attitude_rate_hz: float | None = None,
         quaternion_rate_hz: float | None = None,
         source_time_alignment: bool | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
         thread_name: str = "mavsdk-thread",
     ) -> None:
         if broker is None:
@@ -130,8 +175,11 @@ class MavsdkThread:
             and source_time_alignment != broker.source_time_alignment
         ):
             raise ValueError("MavsdkThread 与 TelemetryBroker 的 source_time_alignment 配置不一致")
+
         self.broker = broker
         self.system_address = system_address
+        self.forward_addresses = tuple(forward_addresses)
+        self.enable_timesync = bool(enable_timesync)
         self.connect_timeout = connect_timeout
         self.wait_for_health = wait_for_health
         self.health_timeout = health_timeout
@@ -139,24 +187,32 @@ class MavsdkThread:
         self.origin_refresh_interval = origin_refresh_interval
         self.reconnect = reconnect
         self.reconnect_delay = reconnect_delay
-        # 遥测速率（None = 不下发，沿用飞控默认）。速率决定帧-遥测内插的精度上限：
-        # 位置 1Hz 时两个采样点相隔十几米，内插等于猜。
+        # 遥测速率（None 或非正数表示不下发，沿用飞控默认）。
         self.position_rate_hz = position_rate_hz
         self.position_velocity_ned_rate_hz = position_velocity_ned_rate_hz
-        self.attitude_rate_hz = attitude_rate_hz
         self.quaternion_rate_hz = quaternion_rate_hz
         self.source_time_alignment = self.broker.source_time_alignment
+        self._on_event = on_event
         self._thread_name = thread_name
 
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._drone: System | None = None
-        self._supervisor: concurrent.futures.Future[Any] | None = None
+        self._cmd_lock = threading.Lock()
+        self._cmd_thread: threading.Thread | None = None
+        self._cmd_queue: queue.Queue[_CmdItem | None] | None = None
+        self._cmd_accepting = False
+
         self._supervisor_lock = threading.Lock()
+        self._supervisor: threading.Thread | None = None
+        self._wake_lock = threading.Lock()
+        self._active_wake: threading.Event | None = None
+
+        self._drone: DroneSession | None = None
         self._started = threading.Event()
         self._ready = threading.Event()
         self._stop_requested = threading.Event()
         self._operation_gate = OperationGate()
+
+        self._stats_lock = threading.Lock()
+        self._callback_overflow_count = 0
 
     # ------------------------------------------------------------------
     # 配置入口
@@ -167,15 +223,15 @@ class MavsdkThread:
         config: "TelemetryConfig",
         *,
         broker: TelemetryBroker | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
         thread_name: str = "mavsdk-thread",
     ) -> "MavsdkThread":
-        """按 :class:`airdrop.config.TelemetryConfig` 装配（含遥测速率下发）。
-
-        把"配置 + 构造"合成一步，调用方只需要拿到配置、塞进来即可。
-        """
+        """按 :class:`airdrop.config.TelemetryConfig` 装配工作线程实例。"""
         return cls(
             broker=broker,
             system_address=config.system_address,
+            forward_addresses=config.forward_addresses,
+            enable_timesync=config.enable_timesync,
             connect_timeout=config.connect_timeout,
             wait_for_health=config.wait_for_health,
             health_timeout=config.health_timeout,
@@ -185,99 +241,112 @@ class MavsdkThread:
             reconnect_delay=config.reconnect_delay,
             position_rate_hz=config.position_rate_hz,
             position_velocity_ned_rate_hz=config.position_velocity_ned_rate_hz,
-            attitude_rate_hz=config.attitude_rate_hz,
             quaternion_rate_hz=config.quaternion_rate_hz,
             source_time_alignment=config.source_time_alignment,
+            on_event=on_event,
             thread_name=thread_name,
         )
 
     # ------------------------------------------------------------------
-    # 生命周期
+    # 状态属性与生命周期
     # ------------------------------------------------------------------
-    def start(self, timeout: float = 5.0) -> None:
-        """启动专用的事件循环线程（幂等）。"""
-        if self._thread and self._thread.is_alive():
-            return
-
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name=self._thread_name,
-            daemon=True,
-        )
-        self._thread.start()
-        if not self._started.wait(timeout):
-            raise RuntimeError("MAVSDK 线程未能启动事件循环")
-
-    def stop(self, timeout: float = 5.0) -> None:
-        """停止连接管理、遥测采集和事件循环，并等待工作线程退出。"""
-        # ⚠ 必须与 connect() 拿**同一把锁**做同一段操作。原来这里不持锁，于是：
-        #   A(connect) 判完 _supervisor.done() 为 True，正准备装入新的 _serve；
-        #   B(stop)  置位 _stop_requested、取走并 cancel 掉**旧** supervisor、
-        #             停循环、join、清引用——B 认为已经干净了；
-        #   A 接着把 _stop_requested 清掉（抹掉 B 的停止意图）并装入新的 _serve
-        #     → System() → mavsdk_server 子进程起来占死固定的 gRPC 50051，
-        #     而 _thread/_loop 引用已被 B 清成 None ⇒ 之后没人能停它。
-        with self._supervisor_lock:
-            self._stop_requested.set()
-            supervisor, self._supervisor = self._supervisor, None
-            if supervisor is not None:
-                supervisor.cancel()
-                # 取消/异常都视为已停止（BLE001 是刻意的：这里不该因为收尾失败而抛出）
-                with contextlib.suppress(Exception):
-                    supervisor.result(timeout=timeout)
-
-        # 绑局部变量：self._loop 会被循环线程在 _run_loop 的 finally 里置 None，
-        # 三次独立读之间可能插进来（200/201 行），AttributeError 会让下面
-        # _release_drone / _ready.clear 全部不执行，留下 mavsdk_server 占用 50051。
-        loop = self._loop
-        if loop is not None and not loop.is_closed() and loop.is_running():
-            loop.call_soon_threadsafe(loop.stop)
-
-        thread = self._thread
-        thread_exited = True
-        if thread is not None:
-            thread.join(timeout=timeout)
-            if thread.is_alive():
-                thread_exited = False
-                # 线程没停就别清引用（清了 start() 会再起一个，且 _loop 正被它用着）。
-                # 保留 _loop/_thread，稍后可再调 stop()；其余收尾照常做。
-                LOGGER.warning("MAVSDK 线程未在 %.1fs 内退出，保留引用（可再调 stop()）", timeout)
-            else:
-                self._thread = None
-                self._loop = None
-
-        drone, self._drone = self._drone, None
-        self._release_drone(drone)  # 幂等；正常路径上会话 finally 已释放过
-        self._ready.clear()
-        # ⚠ 线程没退出时**不能**清 _started：start() 的第一句是
-        # "if self._thread and self._thread.is_alive(): return"，而它 return 之前
-        # 不会 set _started ⇒ 清了之后 "join 超时 → 再调 start()" 这条补救路径
-        # 会空转返回，随后 submit() 打到正在关闭/已关闭的循环上。
-        if thread_exited:
-            self._started.clear()
-
     @property
     def connected(self) -> bool:
         """飞控是否已连接并就绪。"""
         return self._ready.is_set()
 
+    @property
+    def callback_overflow_count(self) -> int:
+        """当前实例累计观测到的 MAVSDK 回调队列溢出次数。"""
+        with self._stats_lock:
+            return self._callback_overflow_count
+
+    def start(self, timeout: float = 5.0) -> None:
+        """启动串行命令执行线程 ``mavsdk-cmd``（幂等）。"""
+        with self._cmd_lock:
+            if self._cmd_thread is not None and self._cmd_thread.is_alive():
+                return
+            self._cmd_accepting = True
+            cmd_queue: queue.Queue[_CmdItem | None] = queue.Queue()
+            self._cmd_queue = cmd_queue
+            self._started.clear()
+            thread = threading.Thread(
+                target=self._run_cmd_loop,
+                args=(cmd_queue,),
+                name=f"{self._thread_name}-cmd",
+                daemon=True,
+            )
+            self._cmd_thread = thread
+            thread.start()
+        if not self._started.wait(timeout):
+            raise RuntimeError("MAVSDK 命令线程未能启动")
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """停止连接监督、遥测订阅与命令线程，并等待全部后台线程退出。"""
+        # 与 connect() 共用 _supervisor_lock，避免停止期间并发拉起新监督线程。
+        with self._supervisor_lock:
+            self._stop_requested.set()
+            self._wake_active()
+            supervisor = self._supervisor
+            if supervisor is not None and supervisor is not threading.current_thread():
+                supervisor.join(timeout=timeout)
+                if supervisor.is_alive():
+                    LOGGER.warning(
+                        "MAVSDK 监督线程未在 %.1fs 内退出，保留引用（可再调 stop()）",
+                        timeout,
+                    )
+                else:
+                    self._supervisor = None
+            elif supervisor is None:
+                self._supervisor = None
+
+        with self._cmd_lock:
+            self._cmd_accepting = False
+            cmd_queue = self._cmd_queue
+            cmd_thread = self._cmd_thread
+            if cmd_queue is not None and cmd_thread is not None and cmd_thread.is_alive():
+                cmd_queue.put(None)
+
+        thread_exited = True
+        if cmd_thread is not None and cmd_thread is not threading.current_thread():
+            cmd_thread.join(timeout=timeout)
+            if cmd_thread.is_alive():
+                thread_exited = False
+                LOGGER.warning(
+                    "MAVSDK 命令线程未在 %.1fs 内退出，保留引用（可再调 stop()）",
+                    timeout,
+                )
+            else:
+                with self._cmd_lock:
+                    if self._cmd_thread is cmd_thread:
+                        self._cmd_thread = None
+                        self._cmd_queue = None
+
+        self._drone = None
+        self._ready.clear()
+        if thread_exited:
+            self._started.clear()
+
     def connect(
         self,
         system_address: str | None = None,
         timeout: float | None = None,
-    ) -> System:
-        """连接飞机并等待就绪（同步方法，可从任意线程调用）。
-
-        流程遵循官方推荐：``System.connect`` → 等待 ``connection_state`` →
-        可选等待 ``health`` → 查询 NED 原点 → 并行采集遥测。
-        返回已就绪的 :class:`System`。
-        """
+    ) -> DroneSession:
+        """连接飞控并等待遥测就绪（同步方法，可从任意线程调用）。"""
         self.start()
+        target_address = system_address or self.system_address
         with self._supervisor_lock:
-            if self._supervisor is None or self._supervisor.done():
+            if self._supervisor is None or not self._supervisor.is_alive():
                 self._stop_requested.clear()
                 self._ready.clear()
-                self._supervisor = self.submit(self._serve(system_address or self.system_address))
+                supervisor = threading.Thread(
+                    target=self._serve,
+                    args=(target_address,),
+                    name=f"{self._thread_name}-supervisor",
+                    daemon=True,
+                )
+                self._supervisor = supervisor
+                supervisor.start()
 
         wait = (
             timeout if timeout is not None else (self.connect_timeout + self.health_timeout + 15.0)
@@ -290,7 +359,7 @@ class MavsdkThread:
     # 遥测 / 指令接口
     # ------------------------------------------------------------------
     def get_snapshot(self) -> TelemetrySnapshot:
-        """返回最新遥测快照（线程安全的快捷方式）。"""
+        """返回最新遥测快照副本（线程安全）。"""
         return self.broker.get_snapshot()
 
     def get_snapshot_at(
@@ -298,7 +367,7 @@ class MavsdkThread:
         timestamp: float,
         mode: str = "interpolate",
     ) -> TelemetrySnapshot | None:
-        """按时间戳查询历史快照，并进行内插或外推（线程安全的快捷方式）。"""
+        """按时间戳查询历史快照（线程安全）。"""
         return self.broker.get_snapshot_at(timestamp, mode)
 
     def get_gps_global_origin(self, timeout: float = 10.0) -> GpsGlobalOrigin:
@@ -316,7 +385,7 @@ class MavsdkThread:
         command: Command | dict[str, Any],
         timeout: float = 30.0,
     ) -> CommandResult:
-        """串行发送指令；超时请求本地取消，结果未知不等于远端撤销。"""
+        """串行发送指令；超时触发本地取消并锁存变更结果未知状态。"""
         if isinstance(command, dict):
             command = Command.from_dict(command)
 
@@ -337,7 +406,7 @@ class MavsdkThread:
                 mutating=command.name not in {"get_snapshot_at", "get_gps_global_origin"},
                 recovery=command.name in {"hold", "rtl", "return_to_launch"},
             )
-        except Exception as exc:  # noqa: BLE001 - MAVSDK 异常统一成 CommandResult 失败
+        except Exception as exc:  # noqa: BLE001 - 统一转换为 CommandResult 失败返回
             return CommandResult(
                 id=command.id,
                 name=command.name,
@@ -349,52 +418,95 @@ class MavsdkThread:
                 },
             )
 
-    def submit(self, coro: Coroutine[Any, Any, Any]) -> concurrent.futures.Future[Any]:
-        """把协程调度到 MAVSDK 事件循环上执行。
+    def submit[T](self, fn: Callable[[], T]) -> concurrent.futures.Future[T]:
+        """向单线程命令队列投递纯同步可调用对象。
 
-        调用方可以用 ``future.result(timeout=...)`` 同步等待结果，但它不提供命令
-        超时门控；业务命令应使用控制器或 send_command。
+        调用方可通过 ``future.result(timeout=...)`` 等待执行完成；业务控制指令应经
+        :class:`~airdrop.telemetry.controller.DroneController` 或 :meth:`send_command`
+        进入共享命令门控。
         """
         self.start(timeout=self._operation_gate.remaining_timeout(5.0))
         self._operation_gate.remaining_timeout(5.0)
-        if self._loop is None:
-            raise RuntimeError("MAVSDK 事件循环不可用")
-        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+        future: concurrent.futures.Future[T] = concurrent.futures.Future()
+        with self._cmd_lock:
+            cmd_queue = self._cmd_queue
+            if (
+                not self._cmd_accepting
+                or cmd_queue is None
+                or self._cmd_thread is None
+                or not self._cmd_thread.is_alive()
+            ):
+                raise RuntimeError("MAVSDK 命令线程不可用")
+            cmd_queue.put((fn, future))
+        return future
 
     # ------------------------------------------------------------------
-    # 内部：事件循环线程
+    # 内部：命令队列线程与唤醒辅助
     # ------------------------------------------------------------------
-    def _run_loop(self) -> None:
-        try:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            self._started.set()
-            LOGGER.info("MAVSDK 事件循环已在线程 %s 中启动", self._thread_name)
-            self._loop.run_forever()
-        finally:
-            self._cancel_pending_tasks()
-            if self._loop is not None:
-                self._loop.close()
-                self._loop = None
+    def _run_cmd_loop(self, cmd_queue: queue.Queue[_CmdItem | None]) -> None:
+        self._started.set()
+        LOGGER.info("MAVSDK 命令线程 %s 已启动", threading.current_thread().name)
+        while True:
+            item = cmd_queue.get()
+            if item is None:
+                break
+            fn, future = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn()
+            except BaseException as exc:  # noqa: BLE001 - 将异常完整传回 Future 调用方
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
 
-    def _cancel_pending_tasks(self) -> None:
-        if self._loop is None or self._loop.is_closed():
+    def _set_active_wake(self, event: threading.Event) -> None:
+        with self._wake_lock:
+            self._active_wake = event
+            if self._stop_requested.is_set():
+                event.set()
+
+    def _clear_active_wake(self, event: threading.Event) -> None:
+        with self._wake_lock:
+            if self._active_wake is event:
+                self._active_wake = None
+
+    def _wake_active(self) -> None:
+        with self._wake_lock:
+            event = self._active_wake
+        if event is not None:
+            event.set()
+
+    # ------------------------------------------------------------------
+    # 内部：诊断事件与日志溢出回调
+    # ------------------------------------------------------------------
+    def _emit_event(self, kind: str, data: dict[str, Any]) -> None:
+        if self._on_event is None:
             return
-        pending = asyncio.all_tasks(self._loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        try:
+            self._on_event(kind, data)
+        except Exception:
+            LOGGER.debug("上报 MAVSDK 事件失败（已忽略）：%s", kind, exc_info=True)
+
+    def _on_sdk_callback_overflow(self, message: str) -> None:
+        """处理 MAVSDK 原生回调队列溢出通知：递增计数并按限频告警上报。"""
+        with self._stats_lock:
+            self._callback_overflow_count += 1
+            count = self._callback_overflow_count
+        if _should_report_overflow(count):
+            LOGGER.warning("MAVSDK 回调队列溢出（累计 %d 次）：%s", count, message)
+            self._emit_event(
+                "mavsdk_callback_overflow",
+                {"count": count, "message": message},
+            )
 
     # ------------------------------------------------------------------
-    # 内部：监督循环（连接 → 采集 → 断开 → 按配置重连）
+    # 内部：监督循环（连接 → 订阅采集 → 断开 → 按配置重连）
     # ------------------------------------------------------------------
-    async def _serve(self, address: str) -> None:
+    def _serve(self, address: str) -> None:
         while not self._stop_requested.is_set():
             try:
-                await self._run_session(address)
-            except asyncio.CancelledError:
-                raise
+                self._run_session(address)
             except Exception:
                 LOGGER.exception("MAVSDK 连接/运行失败")
 
@@ -402,104 +514,270 @@ class MavsdkThread:
                 break
 
             LOGGER.info("%.1fs 后尝试重连 ...", self.reconnect_delay)
-            await asyncio.sleep(self.reconnect_delay)
+            if self._stop_requested.wait(self.reconnect_delay):
+                break
 
-    async def _run_session(self, address: str) -> None:
-        """一次完整会话；正常返回或抛出都意味着本次连接结束。
+    def _run_session(self, address: str) -> None:  # noqa: PLR0912, PLR0915 - 完整会话装配与确定性收尾保持线性可读
+        """执行一次完整连接会话，退出时按确定顺序退订回调并释放底层资源。"""
+        release_log_bridge: Callable[[], None] | None = None
+        config: Configuration | None = None
+        mavsdk: Mavsdk | None = None
+        session: DroneSession | None = None
+        mission_sync: MissionSync | None = None
+        unsubscribers: list[Callable[[], None]] = []
+        session_ended = threading.Event()
 
-        无论会话以何种方式结束（连接失败、遥测中断、被取消），都在
-        finally 里显式终止 mavsdk_server 子进程——不能只把引用置 None
-        然后等待 ``System.__del__``，否则旧子进程可能存活到下一次
-        连接，撞占固定的 gRPC 端口（默认 50051）。
-        """
-        drone: System | None = None
         try:
-            drone = System()
-            await asyncio.wait_for(
-                drone.connect(system_address=address),
-                timeout=self.connect_timeout,
-            )
-            self._drone = drone
+            release_log_bridge = acquire_sdk_log_bridge(self._on_sdk_callback_overflow)
+            if self._stop_requested.is_set():
+                return
 
-            await self._wait_connected(drone)
+            config = Configuration.create_with_component_type(ComponentType.GROUND_STATION)
+            mavsdk = Mavsdk(config)
+            self._configure_connections(mavsdk, address)
+
+            system = self._discover_autopilot(mavsdk)
+            if system is None:
+                if self._stop_requested.is_set():
+                    return
+                raise TimeoutError("等待飞控连接状态超时")
+
+            session = DroneSession.from_system(mavsdk, system)
+            self._drone = session
+
+            # 先注册断连回调再立即复查 is_connected，消除发现与订阅之间的瞬断竞态。
+            def on_connection(connected: bool, _ud: Any = None) -> None:
+                if not connected:
+                    self._ready.clear()
+                    session_ended.set()
+                    self._wake_active()
+
+            conn_handle = system.subscribe_is_connected(on_connection)
+            if conn_handle is not None:
+
+                def unsub_conn() -> None:
+                    system.unsubscribe_is_connected(conn_handle)
+
+                unsubscribers.append(unsub_conn)
+            if not system.is_connected():
+                raise RuntimeError("飞控连接在建立连接监听前已断开")
+
             LOGGER.info("飞控已连接：%s", address)
 
             if self.wait_for_health:
-                await self._wait_healthy(drone)
+                self._wait_healthy(session, session_ended=session_ended)
                 LOGGER.info("飞控健康检查通过")
 
-            # 下发遥测速率。位置/姿态速率直接决定帧-遥测内插的精度上限：
-            # 固定翼 15~20 m/s 平飞时，位置 1Hz 的内插误差是米级，10Hz 才到
-            # 分米级；姿态 1° 误差在 20m 高度 ≈0.35m 地面误差，所以姿态 30Hz 起步。
-            await self._apply_telemetry_rates(drone)
+            if self.enable_timesync:
+                self._setup_timesync(session, unsubscribers, session_ended)
 
-            # 连接就绪后先取一次 NED 原点，之后由采集任务周期刷新。
-            await self._publish_origin(drone)
+            self._apply_telemetry_rates(session)
+            self._subscribe_telemetry_streams(session, unsubscribers, session_ended)
 
+            mission_sync = MissionSync(session.mission_raw, self.broker, drone=session)
+            mission_sync.start()
+
+            origin_in_flight = threading.Event()
+            self._request_origin_async(session, session_ended, origin_in_flight)
+
+            if self._stop_requested.is_set() or session_ended.is_set():
+                return
             self._ready.set()
             LOGGER.info("遥测采集已启动")
-            await self._collect_telemetry(drone)
+
+            self._wait_session_loop(session, session_ended, origin_in_flight)
         finally:
+            session_ended.set()
+            self._clear_active_wake(session_ended)
             self._ready.clear()
             self._drone = None
-            # ⚠ 代理的历史必须随会话一起作废。原来 reset() 放在 connect() **成功
-            # 之后**，于是重连窗口（reconnect_delay 5s + connect_timeout 30s，
-            # 最长 35s）里 broker 还留着上一条会话的历史：connected 已被清成 False，
-            # 但 align() 只看 history_span()、完全不看 connected ⇒ 它会从旧历史
-            # 向后外推最多 35 秒，产出 extrapolated=True、offset 很大的样本，而
-            # 默认 max_extrapolation=None 不过滤。任务路径上有 telemetry_stale_s
-            # 看门狗兜着（会 ABORT），但纯感知链路（sitl_recon 的精度测试、联机
-            # 调试）没有这层兜底，会把两次会话的遥测混进同一段目标统计。
-            # 放进 finally ⇒ 无论会话以何种方式结束（成功/异常/被取消）都作废。
+            # 退订操作在无 Python 状态锁的上下文执行，允许 C++ 安全等待运行中的回调返回。
+            for unsubscribe in reversed(unsubscribers):
+                try:
+                    unsubscribe()
+                except Exception:
+                    LOGGER.debug("退订 MAVSDK 回调句柄失败", exc_info=True)
+            if mission_sync is not None:
+                try:
+                    mission_sync.stop(timeout=RELEASE_TIMEOUT_S)
+                except Exception:
+                    LOGGER.exception("停止 MissionSync 失败")
+            try:
+                self._operation_gate.wait_idle(timeout=RELEASE_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 - 记录排空超时并继续销毁会话
+                LOGGER.warning("等待在途 MAVSDK 命令收尾超时：%s", exc)
+            if mavsdk is not None:
+                try:
+                    mavsdk.destroy()
+                except Exception:
+                    LOGGER.exception("释放 Mavsdk 实例失败")
+            if config is not None:
+                try:
+                    config.destroy()
+                except Exception:
+                    LOGGER.exception("释放 Mavsdk Configuration 失败")
+            # 会话彻底销毁后再作废历史，消除在途异步回调污染重置后 broker 的窗口，
+            # 同时避免重连窗口使用上一会话数据外推。
             self.broker.reset()
-            self._release_drone(drone)
+            if release_log_bridge is not None:
+                release_log_bridge()
 
-    @staticmethod
-    def _release_drone(drone: System | None, timeout: float = RELEASE_TIMEOUT_S) -> None:
-        """显式终止 mavsdk_server 子进程，且**绝不把调用方拖死**。
+    def _configure_connections(self, mavsdk: Mavsdk, address: str) -> None:
+        """建立主连接；配置转发目标时对主地址与各转发地址统一开启转发。"""
+        if self.forward_addresses:
+            mavsdk.add_any_connection_with_handle_and_forwarding(address, ForwardingOption.ON)
+            for forward_url in self.forward_addresses:
+                mavsdk.add_any_connection_with_handle_and_forwarding(
+                    forward_url, ForwardingOption.ON
+                )
+        else:
+            mavsdk.add_any_connection_with_handle(address)
 
-        MAVSDK-Python 没有公开的 ``close()``：``__del__`` 调用的就是这个
-        内部方法，且可以重复调用（子进程未启动时是空操作）。显式调用后
-        即使别处还残留引用（在途指令协程、调用方持有的旧 System），
-        子进程也会立即退出。旧版本 mavsdk 没有该方法时静默跳过，退回
-        引用计数/GC 回收路径。
+    def _discover_autopilot(self, mavsdk: Mavsdk) -> System | None:
+        """通过 ``first_autopilot_async`` 等待飞控发现，收到停止信号时立即取消等待。"""
+        wake = threading.Event()
+        resolved = threading.Event()
+        result_lock = threading.Lock()
+        found: dict[str, System | None] = {"system": None}
 
-        ⚠ 这条路径**可能会永久阻塞**（2026-09 实测：没有飞控/SITL、``connect()``
-        超时之后，gRPC poller 线程报 ``Event loop is closed``，随后
-        ``System.__del__`` / ``_stop_mavsdk_server`` 里的调用不再返回）。它挂在
-        事件循环线程上会把整个会话收尾卡死，挂在 ``stop()`` 的调用方线程上则会把
-        调用方一起拖住（真机没上电、SITL 没起来时都会踩到；回归用例
-        ``tests/test_telemetry.py::test_release_never_blocks_the_caller``）。
-        所以释放放进**守护线程**执行、只等 ``timeout`` 秒：超时就记警告放手——
-        线程是 daemon，进程退出不受影响；它稍后跑完也算收尾成功。最后一个引用也在
-        这个线程里丢掉，于是 ``System.__del__`` 不会落在调用方线程上。
-        """
-        if drone is None:
+        def on_found(system: System | None, _ud: Any = None) -> None:
+            with result_lock:
+                found["system"] = system
+            resolved.set()
+            wake.set()
+
+        self._set_active_wake(wake)
+        handle: Any = None
+        try:
+            if self._stop_requested.is_set():
+                return None
+            handle = mavsdk.first_autopilot_async(self.connect_timeout, on_found)
+            deadline = time.monotonic() + max(self.connect_timeout, 0.0) + 0.5
+            while not resolved.is_set() and not self._stop_requested.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wake.wait(min(0.1, remaining))
+                wake.clear()
+            with result_lock:
+                return found["system"]
+        finally:
+            self._clear_active_wake(wake)
+            if handle is not None:
+                try:
+                    mavsdk.cancel_first_autopilot(handle)
+                except Exception:
+                    LOGGER.debug("取消 first_autopilot 等待失败", exc_info=True)
+
+    def _wait_healthy(
+        self,
+        drone: DroneSession,
+        *,
+        session_ended: threading.Event | None = None,
+    ) -> None:
+        """等待全局位置与返航点健康检查通过，超时后退订并抛出 ``TimeoutError``。"""
+
+        def is_ok(health: Any) -> bool:
+            return bool(
+                getattr(health, "is_global_position_ok", False)
+                and getattr(health, "is_home_position_ok", False)
+            )
+
+        if is_ok(drone.telemetry.health()):
             return
 
-        finished = threading.Event()
+        ready = threading.Event()
+        wake = threading.Event()
 
-        def release() -> None:
+        def on_health(health: Any, _ud: Any = None) -> None:
+            if is_ok(health):
+                ready.set()
+                wake.set()
+
+        handle = drone.telemetry.subscribe_health(on_health)
+        if session_ended is not None:
+            self._set_active_wake(wake)
+        try:
+            # 订阅后再复查一次当前状态，避免状态在首次检查与订阅之间刚好变绿。
+            if is_ok(drone.telemetry.health()):
+                return
+            deadline = time.monotonic() + self.health_timeout
+            while not ready.is_set():
+                if self._stop_requested.is_set():
+                    raise RuntimeError("等待飞控健康检查期间收到停止请求")
+                if session_ended is not None and session_ended.is_set():
+                    raise RuntimeError("等待飞控健康检查期间连接已断开")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"飞控健康检查未在 {self.health_timeout:.0f}s 内通过")
+                wake.wait(min(0.1, remaining))
+                wake.clear()
+        finally:
+            if session_ended is not None:
+                self._clear_active_wake(wake)
+            unsub = getattr(drone.telemetry, "unsubscribe_health", None)
+            if callable(unsub) and handle is not None:
+                try:
+                    unsub(handle)
+                except Exception:
+                    LOGGER.debug("退订 health 回调失败", exc_info=True)
+
+    def _setup_timesync(
+        self,
+        session: DroneSession,
+        unsubscribers: list[Callable[[], None]],
+        session_ended: threading.Event,
+    ) -> None:
+        """启用并订阅 ``TIMESYNC`` 诊断流；不支持时按可选流降级。"""
+        state_lock = threading.Lock()
+        last_synced: bool | None = None
+        last_emit_mono = 0.0
+
+        def on_timesync(status: Any, _ud: Any = None) -> None:
+            nonlocal last_synced, last_emit_mono
+            if session_ended.is_set():
+                return
             try:
-                stop_server = getattr(drone, "_stop_mavsdk_server", None)
-                if callable(stop_server):
-                    stop_server()
+                self.broker.update_timesync_status(status)
+                synced = bool(status.synced)
+                offset_ns = int(status.offset_ns)
+                rtt_ns = int(status.rtt_ns)
             except Exception:
-                LOGGER.exception("终止 mavsdk_server 子进程失败")
-            finally:
-                finished.set()
+                LOGGER.debug("处理 timesync 状态回调失败", exc_info=True)
+                return
 
-        threading.Thread(target=release, name="mavsdk-release", daemon=True).start()
-        if not finished.wait(timeout):
-            LOGGER.warning("mavsdk_server 释放未在 %.1fs 内完成，交给守护线程收尾", timeout)
+            now = time.monotonic()
+            with state_lock:
+                should_emit = (
+                    last_synced is None
+                    or synced != last_synced
+                    or now - last_emit_mono >= TIMESYNC_EVENT_INTERVAL_S
+                )
+                if should_emit:
+                    last_synced = synced
+                    last_emit_mono = now
+            if should_emit:
+                self._emit_event(
+                    "timesync",
+                    {"synced": synced, "offset_ns": offset_ns, "rtt_ns": rtt_ns},
+                )
 
-    async def _apply_telemetry_rates(self, drone: System) -> None:
-        """下发遥测速率（连接就绪后调用一次）。
+        try:
+            session.system.enable_timesync()
+            handle = session.system.subscribe_timesync_status(on_timesync)
+        except Exception as exc:  # noqa: BLE001 - timesync 为可选诊断流，失败时降级
+            LOGGER.info("可选遥测流 timesync 不可用（%s），跳过链路时钟诊断", exc)
+            return
 
-        速率决定 :mod:`airdrop.video.align` 内插的精度上限。
-        单个速率失败只记日志、不中断连接（飞控/固件可能不支持某些流）；
-        ``None``/非正数表示不下发，沿用飞控默认。
-        """
+        if handle is not None:
+
+            def unsub_timesync() -> None:
+                session.system.unsubscribe_timesync_status(handle)
+
+            unsubscribers.append(unsub_timesync)
+
+    def _apply_telemetry_rates(self, drone: Any) -> None:
+        """连接就绪后下发遥测速率；单条失败仅记警告、不中断连接。"""
         wanted = (
             ("position", self.position_rate_hz, drone.telemetry.set_rate_position),
             (
@@ -507,7 +785,6 @@ class MavsdkThread:
                 self.position_velocity_ned_rate_hz,
                 drone.telemetry.set_rate_position_velocity_ned,
             ),
-            ("attitude_euler", self.attitude_rate_hz, drone.telemetry.set_rate_attitude_euler),
             (
                 "attitude_quaternion",
                 self.quaternion_rate_hz,
@@ -518,173 +795,169 @@ class MavsdkThread:
             if rate is None or rate <= 0:
                 continue
             try:
-                await setter(rate)
+                setter(rate)
                 LOGGER.info("遥测速率已设置：%s = %.1f Hz", name, rate)
             except Exception as exc:  # noqa: BLE001 - 单条速率设置失败不阻塞其它流
                 LOGGER.warning("设置遥测速率失败（%s=%.1fHz）：%s", name, rate, exc)
 
-    async def _wait_connected(self, drone: System) -> None:
-        async def wait() -> None:
-            async for state in cast(AsyncIterable[Any], drone.core.connection_state()):
-                if state.is_connected:
-                    return
+    def _subscribe_telemetry_streams(
+        self,
+        session: DroneSession,
+        unsubscribers: list[Callable[[], None]],
+        session_ended: threading.Event,
+    ) -> None:
+        """注册核心与可选遥测回调，并将退订闭包登记到 ``unsubscribers``。"""
+        telemetry = session.telemetry
 
-        try:
-            await asyncio.wait_for(wait(), timeout=self.connect_timeout)
-        except TimeoutError:
-            # from None：这是"等超时"的主动重述，底层 TimeoutError 只是实现细节
-            raise TimeoutError("等待飞控连接状态超时") from None
+        def register(subscribe_fn: Any, unsubscribe_fn: Any, callback: Any, *args: Any) -> None:
+            handle = subscribe_fn(*args, callback)
+            if handle is not None and callable(unsubscribe_fn):
 
-    async def _wait_healthy(self, drone: System) -> None:
-        async def wait() -> None:
-            async for health in cast(AsyncIterable[Any], drone.telemetry.health()):
-                if health.is_global_position_ok and health.is_home_position_ok:
-                    return
+                def unsub() -> None:
+                    unsubscribe_fn(handle)
 
-        try:
-            await asyncio.wait_for(wait(), timeout=self.health_timeout)
-        except TimeoutError:
-            raise TimeoutError(f"飞控健康检查未在 {self.health_timeout:.0f}s 内通过") from None
+                unsubscribers.append(unsub)
 
-    # ------------------------------------------------------------------
-    # 内部：遥测采集（官方示例写法：每条数据流一个任务）
-    # ------------------------------------------------------------------
-    async def _collect_telemetry(self, drone: System) -> None:
-        """并行订阅各遥测流并写入代理。
+        def on_position(position: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_global_position(position)
 
-        任一数据流结束（关闭或异常）都会让 ``TaskGroup`` 取消其余任务并抛出
-        ExceptionGroup，这里记录后正常返回，由监督循环决定重连。
+        def on_home(home: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_home_position(home)
 
-        ⚠ **例外：风估计是"可选流"**（:meth:`_optional_stream`）——它结束或报错只记日志，
-        不影响会话。理由：风只影响弹道精度（没有它按零风降级），而飞控未必支持/未必
-        开启风估计；让一条增强流把整条遥测链路拖进重连循环是不划算的。
-        """
-        try:
-            async with asyncio.TaskGroup() as tg:
-                tg.create_task(self._guarded("connection_state", self._watch_connection(drone)))
-                tg.create_task(self._guarded("position", self._stream_position(drone)))
-                tg.create_task(self._guarded("home", self._stream_home(drone)))
-                tg.create_task(
-                    self._guarded(
-                        "position_velocity_ned",
-                        self._stream_position_velocity_ned(drone),
-                    )
+        def on_attitude_quaternion(quaternion: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_attitude_quaternion(quaternion)
+
+        def on_position_velocity_ned(pv: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_local_position_velocity(pv.position, pv.velocity)
+
+        def on_local_position_ned(message: Any, _ud: Any = None) -> None:
+            if session_ended.is_set():
+                return
+            try:
+                row = json.loads(message.fields_json)
+                stamp = int(row["time_boot_ms"])
+                self.broker.update_local_position_velocity(
+                    SimpleNamespace(north_m=row["x"], east_m=row["y"], down_m=row["z"]),
+                    SimpleNamespace(north_m_s=row["vx"], east_m_s=row["vy"], down_m_s=row["vz"]),
+                    timestamp_us=stamp * 1000,
                 )
-                tg.create_task(self._guarded("attitude_euler", self._stream_attitude_euler(drone)))
-                tg.create_task(
-                    self._guarded(
-                        "attitude_quaternion",
-                        self._stream_attitude_quaternion(drone),
-                    )
-                )
-                tg.create_task(self._guarded("gps_global_origin", self._refresh_origin_loop(drone)))
-                tg.create_task(self._optional_stream("wind", self._stream_wind(drone)))
-                tg.create_task(
-                    self._optional_stream(
-                        "mission_sync",
-                        MissionSync(drone.mission_raw, self.broker, drone=drone).run(),
-                    )
-                )
-                tg.create_task(
-                    self._optional_stream("flight_mode", self._stream_flight_mode(drone))
-                )
-                tg.create_task(self._optional_stream("in_air", self._stream_in_air(drone)))
-        except* Exception as group:  # noqa: BLE001 - 任务组里任一核心流断掉即视为会话结束
-            LOGGER.warning("遥测采集中断：%s", group.exceptions[0])
+            except Exception:
+                LOGGER.exception("解析 LOCAL_POSITION_NED 消息失败")
 
-    async def _watch_connection(self, drone: System) -> None:
-        """持续监视 MAVSDK 核心连接状态，并在退出时关闭订阅。"""
-        stream = cast(AsyncGenerator[Any], drone.core.connection_state())
-        try:
-            async with contextlib.aclosing(stream):
-                async for state in stream:
-                    if not state.is_connected:
-                        self._ready.clear()
-                        raise RuntimeError("飞控连接已断开")
-            raise RuntimeError("飞控连接状态订阅已结束")
-        finally:
-            self._ready.clear()
-
-    @staticmethod
-    async def _guarded(name: str, stream: Coroutine[Any, Any, None]) -> None:
-        """遥测流一旦结束（关闭或异常）就抛出，让 TaskGroup 取消其余任务。"""
-        try:
-            await stream
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"遥测流 {name} 异常结束: {exc}") from exc
-        raise RuntimeError(f"遥测流 {name} 已关闭")
-
-    @staticmethod
-    async def _optional_stream(name: str, stream: Coroutine[Any, Any, None]) -> None:
-        """**可选**遥测流：结束或异常只记日志，不影响会话（见 :meth:`_run_session`）。"""
-        try:
-            await stream
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 可选流失败不是会话失败
-            LOGGER.info("可选遥测流 %s 不可用（%s），相关功能降级", name, exc)
-            return
-        LOGGER.info("可选遥测流 %s 已结束，相关功能降级", name)
-
-    async def _stream_wind(self, drone: System) -> None:
-        async for wind in cast(AsyncIterable[Any], drone.telemetry.wind()):
-            self.broker.update_wind(wind)
-
-    async def _stream_flight_mode(self, drone: System) -> None:
-        """飞行模式 → 快照（状态机用它确认"任务真的启动了"，见 models.py）。"""
-        async for mode in cast(AsyncIterable[Any], drone.telemetry.flight_mode()):
-            self.broker.update_flight_mode(mode)
-
-    async def _stream_in_air(self, drone: System) -> None:
-        """是否在空中 → 快照（状态机的"等起飞"门用它）。"""
-        async for in_air in cast(AsyncIterable[Any], drone.telemetry.in_air()):
-            self.broker.update_in_air(in_air)
-
-    async def _stream_position(self, drone: System) -> None:
-        async for position in cast(AsyncIterable[Any], drone.telemetry.position()):
-            self.broker.update_global_position(position)
-
-    async def _stream_home(self, drone: System) -> None:
-        async for home in cast(AsyncIterable[Any], drone.telemetry.home()):
-            self.broker.update_home_position(home)
-
-    async def _stream_position_velocity_ned(self, drone: System) -> None:
+        register(telemetry.subscribe_position, telemetry.unsubscribe_position, on_position)
+        register(telemetry.subscribe_home, telemetry.unsubscribe_home, on_home)
+        register(
+            telemetry.subscribe_attitude_quaternion,
+            telemetry.unsubscribe_attitude_quaternion,
+            on_attitude_quaternion,
+        )
         if self.source_time_alignment:
-            await self._stream_source_position(drone)
-            return
-        async for pv in cast(AsyncIterable[Any], drone.telemetry.position_velocity_ned()):
-            self.broker.update_local_position_velocity(pv.position, pv.velocity)
-
-    async def _stream_source_position(self, drone: System) -> None:
-        """读取原始位置源时标；消息来自本 System，不额外占用 MAVLink UDP 端口。"""
-        async for message in drone.mavlink_direct.message("LOCAL_POSITION_NED"):
-            row = json.loads(message.fields_json)
-            stamp = int(row["time_boot_ms"])
-            self.broker.update_local_position_velocity(
-                SimpleNamespace(north_m=row["x"], east_m=row["y"], down_m=row["z"]),
-                SimpleNamespace(north_m_s=row["vx"], east_m_s=row["vy"], down_m_s=row["vz"]),
-                # 与 MAVSDK 四元数保持同一原始 boot 钟；32 位回绕按新钟段处理。
-                timestamp_us=stamp * 1000,
+            register(
+                session.mavlink_direct.subscribe_message,
+                session.mavlink_direct.unsubscribe_message,
+                on_local_position_ned,
+                "LOCAL_POSITION_NED",
+            )
+        else:
+            register(
+                telemetry.subscribe_position_velocity_ned,
+                telemetry.unsubscribe_position_velocity_ned,
+                on_position_velocity_ned,
             )
 
-    async def _stream_attitude_euler(self, drone: System) -> None:
-        async for euler in cast(AsyncIterable[Any], drone.telemetry.attitude_euler()):
-            self.broker.update_attitude_euler(euler)
+        def on_wind(wind: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_wind(wind)
 
-    async def _stream_attitude_quaternion(self, drone: System) -> None:
-        async for quaternion in cast(AsyncIterable[Any], drone.telemetry.attitude_quaternion()):
-            self.broker.update_attitude_quaternion(quaternion)
+        def on_flight_mode(mode: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_flight_mode(mode)
+
+        def on_in_air(in_air: Any, _ud: Any = None) -> None:
+            if not session_ended.is_set():
+                self.broker.update_in_air(in_air)
+
+        for name, sub, unsub, cb in (
+            ("wind", telemetry.subscribe_wind, telemetry.unsubscribe_wind, on_wind),
+            (
+                "flight_mode",
+                telemetry.subscribe_flight_mode,
+                telemetry.unsubscribe_flight_mode,
+                on_flight_mode,
+            ),
+            ("in_air", telemetry.subscribe_in_air, telemetry.unsubscribe_in_air, on_in_air),
+        ):
+            try:
+                register(sub, unsub, cb)
+            except Exception as exc:  # noqa: BLE001 - 可选遥测流不可用时仅降级
+                LOGGER.info("可选遥测流 %s 不可用（%s），相关功能降级", name, exc)
+
+    def _wait_session_loop(
+        self,
+        session: DroneSession,
+        session_ended: threading.Event,
+        origin_in_flight: threading.Event,
+    ) -> None:
+        """保持会话运行并周期性非阻塞刷新 NED 原点。"""
+        interval = max(self.origin_refresh_interval, 0.1)
+        self._set_active_wake(session_ended)
+        while not self._stop_requested.is_set() and not session_ended.is_set():
+            if session_ended.wait(interval):
+                break
+            if self._stop_requested.is_set() or session_ended.is_set():
+                break
+            self._request_origin_async(session, session_ended, origin_in_flight)
 
     # ------------------------------------------------------------------
     # 内部：NED 原点（GPS_GLOBAL_ORIGIN）
     # ------------------------------------------------------------------
-    async def _publish_origin(self, drone: System) -> bool:
-        """查询 NED 原点并写入遥测代理；失败时返回 False（保留旧值）。"""
+    def _request_origin_async(
+        self,
+        session: DroneSession,
+        session_ended: threading.Event,
+        in_flight: threading.Event,
+    ) -> None:
+        """异步请求 NED 原点，避免无原点响应时在 C 层长时间阻塞建连或停止。"""
+        if self._stop_requested.is_set() or session_ended.is_set():
+            return
+        get_origin_async = getattr(session.telemetry, "get_gps_global_origin_async", None)
+        if not callable(get_origin_async):
+            self._publish_origin(session)
+            return
+        if in_flight.is_set():
+            return
+        in_flight.set()
+
+        def on_origin(result: Any, origin: Any = None, _ud: Any = None) -> None:
+            try:
+                if self._stop_requested.is_set() or session_ended.is_set():
+                    return
+                if getattr(result, "name", None) != "SUCCESS" or origin is None:
+                    LOGGER.debug("异步获取 GPS 全局原点失败：%s", result)
+                    return
+                if self._drone is not session:
+                    return
+                self.broker.update_gps_global_origin(origin)
+            except Exception:
+                LOGGER.debug("处理 GPS 全局原点异步回调失败", exc_info=True)
+            finally:
+                in_flight.clear()
+
         try:
-            origin = await drone.telemetry.get_gps_global_origin()
-        except Exception as exc:  # noqa: BLE001 - 原点可能尚未就绪，返回 False 保留旧值
+            get_origin_async(on_origin)
+        except Exception as exc:  # noqa: BLE001 - 单次异步原点请求失败不中断会话
+            in_flight.clear()
+            LOGGER.debug("发起异步获取 GPS 全局原点失败：%s", exc)
+
+    def _publish_origin(self, drone: Any) -> bool:
+        """同步查询 NED 原点并写入遥测代理；失败或连接已切换时返回 False。"""
+        try:
+            origin = drone.telemetry.get_gps_global_origin()
+        except Exception as exc:  # noqa: BLE001 - 原点可能尚未就绪，保留快照旧值
             LOGGER.debug("获取 GPS 全局原点失败：%s", exc)
             return False
         if self._drone is not drone:
@@ -692,16 +965,10 @@ class MavsdkThread:
         self.broker.update_gps_global_origin(origin)
         return True
 
-    async def _refresh_origin_loop(self, drone: System) -> None:
-        interval = max(self.origin_refresh_interval, 0.1)
-        while True:
-            await asyncio.sleep(interval)
-            await self._publish_origin(drone)
-
-    async def _query_origin(self) -> GpsGlobalOrigin:
+    def _query_origin(self) -> GpsGlobalOrigin:
         drone = self.require_drone()
         try:
-            origin = await drone.telemetry.get_gps_global_origin()
+            origin = drone.telemetry.get_gps_global_origin()
         except Exception as exc:
             raise RuntimeError("无法获取 NED 原点（GPS_GLOBAL_ORIGIN）") from exc
         if self._drone is not drone:
@@ -712,21 +979,16 @@ class MavsdkThread:
     # ------------------------------------------------------------------
     # 内部：指令执行
     # ------------------------------------------------------------------
-    def require_drone(self) -> System:
-        """返回已连接的 :class:`System`；未连接时抛出。
-
-        公开给任务级模块用（:class:`~airdrop.telemetry.controller.DroneController`
-        要拿它去调 mission/gripper 插件）。**只能在 MAVSDK 线程的事件循环上调用**
-        ——跨线程拿到的 System 引用在会话结束后就失效了。
-        """
+    def require_drone(self) -> DroneSession:
+        """返回当前已连接的 :class:`DroneSession`；未连接时抛出 ``RuntimeError``。"""
         drone = self._drone
         if drone is None:
             raise RuntimeError("MAVSDK 尚未连接")
         return drone
 
-    async def _execute_command(self, command: Command) -> CommandResult:
+    def _execute_command(self, command: Command) -> CommandResult:
         try:
-            data = await self._dispatch(command.name, command.params)
+            data = self._dispatch(command.name, command.params)
             return CommandResult(
                 id=command.id,
                 name=command.name,
@@ -735,7 +997,7 @@ class MavsdkThread:
             )
         except (ActionError, TelemetryError) as exc:
             if _error_code(exc) == "TIMEOUT":
-                # 插件自己的超时也无法证明命令未执行，交给共享门控锁存。
+                # 插件超时同样无法确认远端未执行，交由共享门控锁存未知状态。
                 raise
             LOGGER.warning("指令 %s 被拒绝：%s", command.name, exc)
             return CommandResult(
@@ -756,18 +1018,18 @@ class MavsdkThread:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-    async def _dispatch(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
         drone = self.require_drone()
 
         if name == "get_snapshot_at":
             return self._query_snapshot_at(params)
         if name == "get_gps_global_origin":
-            return await self._origin_info(drone)
+            return self._origin_info(drone)
 
         if name in ("arm", "takeoff") and self.require_health_for_actions:
-            await self._wait_healthy(drone)
+            self._wait_healthy(drone)
 
-        await self._run_action(drone, name, params)
+        self._run_action(drone, name, params)
         return {"name": name, "params": params}
 
     def _query_snapshot_at(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -780,8 +1042,8 @@ class MavsdkThread:
             raise RuntimeError("没有可用于查询的遥测历史")
         return {"timestamp": timestamp, "snapshot": snapshot.as_dict()}
 
-    async def _origin_info(self, drone: System) -> dict[str, Any]:
-        await self._publish_origin(drone)  # 失败时回退到快照中的旧值
+    def _origin_info(self, drone: Any) -> dict[str, Any]:
+        self._publish_origin(drone)  # 失败时回退到快照中的旧值
         snapshot = self.broker.get_snapshot()
         if snapshot.origin_latitude_deg is None:
             raise RuntimeError("无法获取 NED 原点（GPS_GLOBAL_ORIGIN）")
@@ -794,29 +1056,29 @@ class MavsdkThread:
         }
 
     @staticmethod
-    async def _run_action(drone: System, name: str, params: dict[str, Any]) -> None:
+    def _run_action(drone: Any, name: str, params: dict[str, Any]) -> None:
         action = drone.action
         if name == "arm":
-            await action.arm()
+            action.arm()
         elif name == "arm_force":
-            await action.arm_force()
+            action.arm_force()
         elif name == "disarm":
-            await action.disarm()
+            action.disarm()
         elif name == "takeoff":
-            await action.takeoff()
+            action.takeoff()
         elif name == "land":
-            await action.land()
+            action.land()
         elif name == "hold":
-            await action.hold()
+            action.hold()
         elif name == "kill":
-            await action.kill()
+            action.kill()
         elif name in ("rtl", "return_to_launch"):
-            await action.return_to_launch()
+            action.return_to_launch()
         elif name == "set_takeoff_altitude":
-            await action.set_takeoff_altitude(float(params["altitude_m"]))
+            action.set_takeoff_altitude(float(params["altitude_m"]))
         elif name == "set_return_to_launch_altitude":
-            await action.set_return_to_launch_altitude(float(params["relative_altitude_m"]))
+            action.set_return_to_launch_altitude(float(params["relative_altitude_m"]))
         elif name == "set_current_speed":
-            await action.set_current_speed(float(params["speed_m_s"]))
+            action.set_current_speed(float(params["speed_m_s"]))
         else:  # 已被 SUPPORTED_COMMANDS 拦截
             raise ValueError(f"不支持的指令: {name}")
